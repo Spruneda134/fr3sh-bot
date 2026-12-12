@@ -1,0 +1,31 @@
+{
+  "club": {
+    "clubId": "fixture-club",
+    "name": "Fr3sh FC",
+    "division": 5,
+    "season": 2,
+    "gamesPlayed": 12,
+    "wins": 7,
+    "draws": 2,
+    "losses": 3,
+    "goalsFor": 31,
+    "goalsAgainst": 18,
+    "cleanSheets": 4
+  },
+  "matches": [
+    {
+      "id": "fixture-win-1",
+      "completedAt": "2026-12-11T23:30:00Z",
+      "opponentName": "Sunday League FC",
+      "clubScore": 4,
+      "opponentScore": 1,
+      "result": "win",
+      "competitionType": "league",
+      "completed": true,
+      "playerStats": [
+        { "playerId": "p1", "username": "Fr3sh Striker", "position": "ST", "goals": 3, "assists": 1, "rating": 9.8 },
+        { "playerId": "p2", "username": "Fr3sh Keeper", "position": "GK", "goals": 0, "assists": 0, "rating": 8.4, "saves": 11, "cleanSheet": false }
+      ]
+    }
+  ]
+}

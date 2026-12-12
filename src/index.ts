@@ -1,0 +1,162 @@
+import pino from "pino";
+import { randomUUID } from "node:crypto";
+import { loadEnv } from "./config/env.js";
+import { MockProvider } from "./providers/mock.provider.js";
+import { JsonProvider } from "./providers/json.provider.js";
+import { EaProvider } from "./providers/ea.provider.js";
+import { createProductionRepository } from "./database/factory.js";
+import { PollMatchesJob } from "./jobs/poll-matches.job.js";
+import { TwitterPublisher } from "./twitter/publisher.js";
+import { QueueWorker } from "./queue/queue.worker.js";
+import { createSupabaseClient } from "./database/client.js";
+import { SupabaseOAuthTokenStore } from "./twitter/token-store.js";
+import { OAuthTokenManager } from "./twitter/oauth.js";
+
+async function main() {
+  const env = loadEnv();
+  const logger = pino({ level: env.LOG_LEVEL });
+  // Production storage is always Supabase; failure to configure it is fatal, never a silent memory fallback.
+  const repository = createProductionRepository(env);
+  const workerId = `worker-${randomUUID()}`;
+  const supabase = createSupabaseClient(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY);
+  const tokenStore = supabase && env.X_TOKEN_ENCRYPTION_KEY
+    ? new SupabaseOAuthTokenStore(supabase, env.X_TOKEN_ENCRYPTION_KEY)
+    : null;
+  const oauthTokens = tokenStore
+    ? new OAuthTokenManager(
+      { clientId: env.X_CLIENT_ID, clientSecret: env.X_CLIENT_SECRET, redirectUri: env.X_REDIRECT_URI },
+      tokenStore
+    )
+    : null;
+
+  let provider;
+  if (env.FC_DATA_PROVIDER === "json") {
+    provider = new JsonProvider(env.FC_IMPORT_PATH || "fixtures/matches.json");
+  } else if (env.FC_DATA_PROVIDER === "ea") {
+    if (!env.CLUB_ID || !env.CLUB_PLATFORM) {
+      logger.error("EA provider requires CLUB_ID and CLUB_PLATFORM.");
+      process.exitCode = 1;
+      return;
+    }
+    provider = new EaProvider({ baseUrl: env.FC_API_BASE_URL, clubId: env.CLUB_ID, platform: env.CLUB_PLATFORM, clubName: env.CLUB_NAME, logger });
+  } else {
+    provider = new MockProvider();
+  }
+
+  const pollJob = new PollMatchesJob(provider, repository, env);
+  const publisher = new TwitterPublisher(oauthTokens, {
+    clientId: env.X_CLIENT_ID,
+    clientSecret: env.X_CLIENT_SECRET,
+    dryRun: env.DRY_RUN,
+    botEnabled: env.BOT_ENABLED
+  });
+  const queueWorker = new QueueWorker(repository, publisher, {
+    maxPerDay: env.MAX_TWEETS_PER_DAY,
+    minSeconds: env.MIN_SECONDS_BETWEEN_TWEETS,
+    timezone: env.TIMEZONE,
+    maxRetries: env.MAX_PUBLISH_RETRIES,
+    workerId
+  });
+
+  let stopping = false;
+  let pollTimer: NodeJS.Timeout | undefined;
+  let queueTimer: NodeJS.Timeout | undefined;
+  const heartbeat: { timer?: NodeJS.Timeout } = {};
+  const LOCK_NAME = "fr3sh-bot-worker";
+  const LOCK_TTL_SECONDS = 120;
+
+  const schedulePoll = () => {
+    if (stopping) return;
+    const intervalMinutes = pollJob.getInterval();
+    pollTimer = setTimeout(async () => {
+      try {
+        const result = await pollJob.run();
+        logger.info({ ...result, mode: pollJob.currentMode, intervalMinutes: pollJob.getInterval() }, "Match polling completed");
+      } catch (error) {
+        logger.error({ err: error }, "Match polling failed");
+      }
+      schedulePoll();
+    }, intervalMinutes * 60_000);
+  };
+
+  const scheduleQueue = () => {
+    if (stopping) return;
+    queueTimer = setTimeout(async () => {
+      try {
+        const item = await queueWorker.processOne();
+        if (item) logger.info({ queueId: item.id, status: item.status }, "Publishing queue processed");
+      } catch (error) {
+        logger.error({ err: error }, "Publishing queue failed");
+      }
+      scheduleQueue();
+    }, env.QUEUE_CHECK_INTERVAL_SECONDS * 1000);
+  };
+
+  const shutdown = (signal: string) => {
+    if (stopping) return;
+    stopping = true;
+    if (pollTimer) clearTimeout(pollTimer);
+    if (queueTimer) clearTimeout(queueTimer);
+    if (heartbeat.timer) clearInterval(heartbeat.timer);
+    repository.releaseLock(LOCK_NAME, workerId)
+      .catch(error => logger.error({ err: error }, "Failed to release worker lock"))
+      .finally(() => logger.info({ signal }, "Fr3sh FC bot shutting down"));
+  };
+
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+
+  // Fail fast: the worker needs reachable storage, an exclusive lock, and an established baseline.
+  try {
+    await repository.ping();
+    await repository.ensureClub();
+    if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
+      logger.error("Another worker holds the lock; refusing to start a second worker.");
+      process.exitCode = 1;
+      return;
+    }
+    if (!(await repository.getState())?.baselineEstablishedAt) {
+      await repository.releaseLock(LOCK_NAME, workerId);
+      logger.error("No baseline exists. Run `npm run bot:init-baseline -- --confirm` once before starting the worker.");
+      process.exitCode = 1;
+      return;
+    }
+  } catch (error) {
+    logger.error({ err: error }, "Persistent storage is unavailable; refusing to start without it");
+    process.exitCode = 1;
+    return;
+  }
+  heartbeat.timer = setInterval(async () => {
+    try {
+      if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
+        logger.error("Worker lock lost; stopping to avoid overlapping workers.");
+        process.exitCode = 1;
+        shutdown("LOCK_LOST");
+      }
+    } catch (error) {
+      logger.error({ err: error }, "Worker lock heartbeat failed");
+    }
+  }, 30_000);
+
+  logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: env.BOT_ENABLED }, "Fr3sh FC bot started");
+  try {
+    const providerCheck = await provider.check();
+    logger.info({ ok: providerCheck.ok, detail: providerCheck.detail }, "Data provider check");
+  } catch (error) {
+    logger.error({ err: error }, "Data provider check failed");
+  }
+
+  try {
+    const initial = await pollJob.run();
+    logger.info({ ...initial, mode: pollJob.currentMode, intervalMinutes: pollJob.getInterval() }, "Initial polling cycle completed");
+  } catch (error) {
+    logger.error({ err: error }, "Initial polling cycle failed");
+  }
+  schedulePoll();
+  scheduleQueue();
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -1,0 +1,243 @@
+import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
+import {
+  BaselineRequiredError,
+  RepositoryError,
+  type BaselineResult,
+  type BotRepository,
+  type CareerStatsRow,
+  type ClaimOptions,
+  type ClaimResult,
+  type CompleteMatchInput,
+  type FailTweetInput,
+  type PersistedState,
+  type ProcessSnapshotInput,
+  type QueueItem,
+  type RecordRow,
+  type RecordUpdate,
+  type RunRecord,
+  type StatePatch,
+  type StoredSnapshot
+} from "./repository.js";
+
+export interface RpcClient {
+  rpc(fn: string, args: Record<string, unknown>): PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>;
+}
+
+export interface ClubIdentity {
+  id: string;
+  externalClubId: string;
+  name: string;
+  platform: string;
+}
+
+type Json = Record<string, unknown>;
+
+/**
+ * Every operation is a single Postgres function call, so related writes are atomic. Failures are always
+ * surfaced as RepositoryError; there is no fallback to in-memory storage.
+ */
+export class SupabaseRepository implements BotRepository {
+  readonly kind = "supabase" as const;
+
+  constructor(private readonly client: RpcClient, private readonly club: ClubIdentity) {}
+
+  private async call<T = Json>(operation: string, params: Json = {}): Promise<T> {
+    let result;
+    try {
+      result = await this.client.rpc(operation, { p: { club_id: this.club.id, ...params } });
+    } catch (error) {
+      throw new RepositoryError(error instanceof Error ? error.message : "Database request failed", operation);
+    }
+    if (result.error) {
+      if (result.error.message.includes("BASELINE_REQUIRED")) throw new BaselineRequiredError();
+      throw new RepositoryError(result.error.message, operation, result.error.code);
+    }
+    return result.data as T;
+  }
+
+  async ping() {
+    await this.call("bot_ping");
+  }
+
+  async ensureClub() {
+    await this.call("bot_ensure_club", { id: this.club.id, externalClubId: this.club.externalClubId, name: this.club.name, platform: this.club.platform });
+  }
+
+  async getState(): Promise<PersistedState | null> {
+    const data = await this.call<Json>("bot_get_state");
+    if (!data.exists) return null;
+    const { exists, ...state } = data;
+    return (exists ? state : null) as unknown as PersistedState | null;
+  }
+
+  async saveState(patch: StatePatch) {
+    await this.call("bot_save_state", { patch });
+  }
+
+  async initializeBaseline(input: { matches: Match[]; snapshot?: ClubSnapshot; now?: string; force?: boolean }): Promise<BaselineResult> {
+    const data = await this.call<Json>("bot_initialize_baseline", {
+      matches: input.matches.map(serializeMatch),
+      snapshot: input.snapshot ?? null,
+      now: input.now,
+      force: input.force ?? false
+    });
+    return {
+      already: Boolean(data.already),
+      matchesStored: Number(data.matchesStored ?? 0),
+      baselineEstablishedAt: String(data.baselineEstablishedAt)
+    };
+  }
+
+  async ingestMatches(matches: Match[]): Promise<string[]> {
+    const data = await this.call<Json>("bot_ingest_matches", { matches: matches.map(serializeMatch) });
+    return (data.inserted as string[]) ?? [];
+  }
+
+  async listPendingMatches(): Promise<Match[]> {
+    return (await this.call<Json[]>("bot_list_pending_matches")).map(deserializeMatch);
+  }
+
+  async getMatches(limit = 200): Promise<Match[]> {
+    return (await this.call<Json[]>("bot_get_matches", { limit })).map(deserializeMatch);
+  }
+
+  async completeMatch(input: CompleteMatchInput) {
+    const data = await this.call<Json>("bot_complete_match", {
+      match_id: input.matchId,
+      events: input.events,
+      records: (input.records ?? []).map(r => ({ scope: r.scope, player_id: r.playerId, key: r.key, value: r.value, achieved_at: r.achievedAt })),
+      session: input.session ?? null,
+      ttl_minutes: input.ttlMinutes,
+      ...(input.lastDetectedMatchAt ? { lastDetectedMatchAt: input.lastDetectedMatchAt } : {})
+    });
+    return { already: Boolean(data.already), events: Number(data.events ?? 0), queued: Number(data.queued ?? 0) };
+  }
+
+  async saveSession(session: GamingSession) {
+    await this.call("bot_save_session", { session });
+  }
+
+  async enqueueEvent(event: DetectedEvent, text: string, options: { sessionId?: string; ttlMinutes?: number } = {}) {
+    const data = await this.call<Json>("bot_enqueue_event", { event, text, session_id: options.sessionId, ttl_minutes: options.ttlMinutes });
+    return Boolean(data.queued);
+  }
+
+  async recentTweets(limit = 8) {
+    return this.call<string[]>("bot_recent_tweets", { limit });
+  }
+
+  async claimTweet(options: ClaimOptions): Promise<ClaimResult> {
+    const data = await this.call<Json>("bot_claim_tweet", {
+      worker_id: options.workerId,
+      day_start: options.dayStart,
+      max_per_day: options.maxPerDay,
+      min_seconds: options.minSeconds,
+      lease_seconds: options.leaseSeconds
+    });
+    return {
+      item: data.item ? (data.item as unknown as QueueItem) : undefined,
+      blocked: data.blocked as ClaimResult["blocked"],
+      recovered: Number(data.recovered ?? 0)
+    };
+  }
+
+  async markPublishStarted(queueId: string, workerId: string) {
+    return Boolean((await this.call<Json>("bot_mark_publish_started", { queue_id: queueId, worker_id: workerId })).ok);
+  }
+
+  async completeTweet(queueId: string, workerId: string, tweetId: string) {
+    return Boolean((await this.call<Json>("bot_complete_tweet", { queue_id: queueId, worker_id: workerId, tweet_id: tweetId })).ok);
+  }
+
+  async failTweet(queueId: string, workerId: string, input: FailTweetInput) {
+    return Boolean((await this.call<Json>("bot_fail_tweet", {
+      queue_id: queueId,
+      worker_id: workerId,
+      status: input.status,
+      attempts: input.attempts,
+      next_attempt_at: input.nextAttemptAt,
+      error: input.error
+    })).ok);
+  }
+
+  async acquireLock(name: string, holder: string, ttlSeconds: number) {
+    return Boolean((await this.call<Json>("bot_acquire_lock", { name, holder, ttl_seconds: ttlSeconds })).acquired);
+  }
+
+  async releaseLock(name: string, holder: string) {
+    await this.call("bot_release_lock", { name, holder });
+  }
+
+  async recordRun(run: RunRecord) {
+    await this.call("bot_record_run", {
+      outcome: run.outcome,
+      retrieved: run.retrieved,
+      new_matches: run.newMatches,
+      events: run.events,
+      queued: run.queued,
+      error: run.error,
+      backoff_until: run.backoffUntil
+    });
+  }
+
+  async saveSnapshot(snapshot: ClubSnapshot, at?: string) {
+    await this.processSnapshot({ snapshot, at, events: [] });
+  }
+
+  async getSnapshots(limit = 5): Promise<StoredSnapshot[]> {
+    return this.call<StoredSnapshot[]>("bot_get_snapshots", { limit });
+  }
+
+  async processSnapshot(input: ProcessSnapshotInput) {
+    const data = await this.call<Json>("bot_process_snapshot", {
+      snapshot: input.snapshot,
+      snapshot_at: input.at,
+      anomalies: input.anomalies ?? [],
+      events: input.events,
+      expected_previous_id: input.expectedPreviousId ?? null,
+      check_previous: input.expectedPreviousId !== undefined,
+      ttl_minutes: input.ttlMinutes
+    });
+    return { saved: Boolean(data.saved), stale: Boolean(data.stale), events: Number(data.events ?? 0), queued: Number(data.queued ?? 0) };
+  }
+
+  async getRecords(): Promise<RecordRow[]> {
+    return this.call<RecordRow[]>("bot_get_record_rows");
+  }
+
+  async upsertRecord(input: RecordUpdate) {
+    const data = await this.call<Json>("bot_upsert_record", {
+      scope: input.scope,
+      player_id: input.playerId,
+      key: input.key,
+      value: input.value,
+      match_id: input.matchId,
+      achieved_at: input.achievedAt
+    });
+    return Boolean(data.updated);
+  }
+
+  async getCareerStats() {
+    return this.call<CareerStatsRow[]>("bot_get_career_stats");
+  }
+
+  async getStatus() {
+    return this.call<Json>("bot_status");
+  }
+
+  async acquireWorkerLockOrThrow(name: string, holder: string, ttlSeconds: number) {
+    if (!(await this.acquireLock(name, holder, ttlSeconds))) {
+      throw new RepositoryError("Another worker holds the lock; refusing to start a second worker.", "bot_acquire_lock");
+    }
+  }
+}
+
+function serializeMatch(match: Match): Json {
+  // Undefined statistics are dropped by JSON serialisation, so they reach the database as NULL, never 0.
+  return { ...match, raw: {} };
+}
+
+function deserializeMatch(row: Json): Match {
+  const match = Object.fromEntries(Object.entries(row).filter(([key]) => key !== "status")) as unknown as Match;
+  return { ...match, playerStats: match.playerStats ?? [], raw: null };
+}
