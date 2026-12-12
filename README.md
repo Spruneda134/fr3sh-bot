@@ -16,7 +16,7 @@ The reported base URL is `https://proclubs.ea.com/api/fc`. Authentication, param
 
 ## Local setup
 
-1. Install Node.js 20 or newer.
+1. Install Node.js 22 or newer.
 2. Run `npm install`.
 3. Copy `.env.example` to `.env`.
 4. Use mock mode for local work:
