@@ -2,6 +2,7 @@ import "dotenv/config";
 import { z } from "zod";
 import { achievementConfigFromEnv } from "./achievements.js";
 import { performanceConfigFromEnv } from "./performance.js";
+import { parseSeasonCalendar } from "../services/season-calendar.js";
 
 const schema = z.object({
   CLUB_NAME: z.string().min(1).default("Fr3sh FC"),
@@ -10,6 +11,42 @@ const schema = z.object({
   FC_API_BASE_URL: z.string().url().default("https://proclubs.ea.com/api/fc"),
   FC_DATA_PROVIDER: z.enum(["mock", "json", "ea"]).default("mock"),
   FC_IMPORT_PATH: z.string().optional().default(""),
+  SEASON_CALENDAR: z.string().default("").refine(value => {
+    try {
+      parseSeasonCalendar(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "SEASON_CALENDAR must contain valid, non-overlapping verified season intervals"),
+  CHARACTER_NAME_OVERRIDES: z.string().default("").refine(value => {
+    if (!value.trim()) return true;
+    try {
+      return z.record(z.string().trim().min(1).max(64).refine(name =>
+        !name.includes("@") && [...name].every(char => char.charCodeAt(0) >= 32)
+      )).parse(JSON.parse(value)) !== undefined;
+    } catch {
+      return false;
+    }
+  }, "CHARACTER_NAME_OVERRIDES must be a JSON object mapping player IDs to character names"),
+  EA_MEMBER_POLL_INTERVAL_MINUTES: z.coerce.number().positive().optional(),
+  EA_MEMBER_ACTIVE_POLL_INTERVAL_MINUTES: z.coerce.number().positive().optional(),
+  EA_MEMBER_INACTIVE_POLL_INTERVAL_MINUTES: z.coerce.number().positive().optional(),
+  RECONCILIATION_INTERVAL_HOURS: z.coerce.number().positive().default(6),
+  EA_GOAL_MILESTONE_INTERVAL: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(100),
+  EA_ASSIST_MILESTONE_INTERVAL: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(100),
+  EA_APPEARANCE_MILESTONE_INTERVAL: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(100),
+  MILESTONE_WATCH_ENABLED: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
+  MILESTONE_WATCH_DISTANCE: z.coerce.number().int().positive().default(10),
+  PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
+  PLAYER_DEBUT_CONFIRMATIONS: z.string().default("").refine(value => {
+    if (!value.trim()) return true;
+    try {
+      return z.record(z.string().trim().min(1)).parse(JSON.parse(value)) !== undefined;
+    } catch {
+      return false;
+    }
+  }, "PLAYER_DEBUT_CONFIRMATIONS must map match-player IDs to verified debut match IDs"),
   SUPABASE_URL: z.string().optional().default(""),
   SUPABASE_SECRET_KEY: z.string().optional().default(""),
   X_CLIENT_ID: z.string().optional().default(""),
@@ -18,6 +55,8 @@ const schema = z.object({
   X_TOKEN_ENCRYPTION_KEY: z.string().optional().default(""),
   OPENAI_API_KEY: z.string().optional().default(""),
   OPENAI_MODEL: z.string().default("gpt-4o-mini"),
+  OPENAI_REASONING_EFFORT: z.enum(["", "none", "low", "medium", "high", "xhigh"]).default(""),
+  OPENAI_MAX_COMPLETION_TOKENS: z.coerce.number().int().positive().default(200),
   AI_GENERATION_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   TIMEZONE: z.string().default("America/Chicago"),
   INACTIVE_POLL_INTERVAL_MINUTES: z.coerce.number().positive().default(30),
@@ -62,5 +101,10 @@ const schema = z.object({
 export type Env = z.infer<typeof schema>;
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  return schema.parse(source);
+  const parsed = schema.parse(source);
+  return {
+    ...parsed,
+    EA_MEMBER_ACTIVE_POLL_INTERVAL_MINUTES: parsed.EA_MEMBER_ACTIVE_POLL_INTERVAL_MINUTES ?? parsed.EA_MEMBER_POLL_INTERVAL_MINUTES ?? 15,
+    EA_MEMBER_INACTIVE_POLL_INTERVAL_MINUTES: parsed.EA_MEMBER_INACTIVE_POLL_INTERVAL_MINUTES ?? parsed.EA_MEMBER_POLL_INTERVAL_MINUTES ?? 60
+  };
 }

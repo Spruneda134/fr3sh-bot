@@ -2,6 +2,7 @@ import type { DetectedEvent } from "../types/index.js";
 import type { GenerationContext } from "./context.js";
 import { allowedNumbers, knownNames, type FactSheet } from "./facts.js";
 import { MAX_TWEET_WEIGHT, weightedTweetLength } from "./tweet-length.js";
+import { hasAutomationReference } from "../services/ea-members.js";
 
 const BANNED = new RegExp([
   "let'?s go", "buckle up", "roller ?coaster", "testament", "game[- ]?changer", "stay tuned", "in the world of", "delve", "unleash",
@@ -150,9 +151,22 @@ function groundNumbers(text: string, facts: FactSheet): string | null {
   return null;
 }
 
+function groundPlayerMatchStats(text: string, facts: FactSheet): string | null {
+  const player = facts.player;
+  if (!facts.match || !player) return null;
+  const countWords: Record<string, number> = { ...COMBINED_WORDS, zero: 0, one: 1 };
+  for (const match of text.matchAll(/\b(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen)\s+(goals?(?!\s+contributions?)|assists?|saves?|appearances?)\b/gi)) {
+    const value = /^\d+$/.test(match[1]!) ? Number(match[1]) : countWords[match[1]!.toLowerCase()];
+    const metric = match[2]!.toLowerCase();
+    const expected = metric.startsWith("goal") ? player.goals : metric.startsWith("assist") ? player.assists : metric.startsWith("save") ? player.saves : undefined;
+    if (value !== expected) return `the ${metric} count is not verified for this player in this match`;
+  }
+  return null;
+}
+
 const ACHIEVEMENT_WORDS: Record<string, (kinds: string[]) => boolean> = {
   record: kinds => kinds.includes("record") || kinds.includes("club_player_record"),
-  milestone: kinds => kinds.includes("club_milestone") || kinds.includes("player_milestone"),
+  milestone: kinds => kinds.includes("club_milestone") || kinds.includes("player_milestone") || kinds.includes("milestone_watch"),
   promoted: kinds => kinds.includes("promotion"),
   promotion: kinds => kinds.includes("promotion"),
   promotions: kinds => kinds.includes("promotion"),
@@ -186,7 +200,7 @@ function checkAchievement(text: string, facts: FactSheet): string | null {
   if (a.kinds.includes("personal_best") && !a.kinds.includes("record") && !a.kinds.includes("club_player_record") && /\b(club|team|all[- ]time)\s+records?\b|\brecords?\b/.test(lower)) {
     return "a personal best must not be described as a record";
   }
-  const standalone = ["CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE"].includes(facts.eventType);
+  const standalone = ["CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE", "MILESTONE_WATCH"].includes(facts.eventType);
   if (!standalone) return null;
   if (facts.eventType === "CLUB_PROMOTION" && !/promot/.test(lower)) return "a promotion announcement must say promotion";
   if (facts.eventType === "CLUB_RELEGATION" && !/relegat/.test(lower)) return "a relegation announcement must say relegation";
@@ -194,7 +208,9 @@ function checkAchievement(text: string, facts: FactSheet): string | null {
   if (a.thresholds.length > 0 && !a.thresholds.some(t => new RegExp(`(^|[^\\d.,])${String(t).replace(/(\d)(?=(\d{3})+$)/g, "$1,?")}(?![\\d])`).test(text))) {
     return "a milestone announcement must state the milestone number";
   }
-  if (facts.eventType === "PLAYER_MILESTONE" && !/\btracked\b/.test(lower)) return "a player milestone must be labelled as tracked";
+  if (facts.eventType === "PLAYER_MILESTONE" && a.requiresTrackedLabel && !/\btracked\b/.test(lower)) return "a player milestone must be labelled as tracked";
+  if (["PLAYER_MILESTONE", "MILESTONE_WATCH"].includes(facts.eventType) && Object.keys(a.playerNumbers).length > 0
+    && !Object.keys(a.playerNumbers).some(name => lower.includes(name))) return "does not name the milestone player";
   return null;
 }
 
@@ -212,12 +228,25 @@ export function validateGeneratedTweet(text: string, event: DetectedEvent, conte
   if ((text.match(/!/g) ?? []).length > 1) return "more than one exclamation mark";
   const banned = text.match(BANNED);
   if (banned) return `uses a banned generic phrase ("${banned[0]}")`;
+  if (hasAutomationReference(text)) return "refers to automation";
+  if (event.matchId && event.data.competitionType !== undefined) {
+    const competition = event.data.competitionType;
+    if (competition === "league" && !/\bleague\b/i.test(text)) return "does not identify the league match";
+    if (competition === "playoff" && !/\bplayoffs?\b/i.test(text)) return "does not identify the playoff match";
+    if (competition === "friendly" && !/\bfriendly\b/i.test(text)) return "does not identify the friendly match";
+  }
   const time = text.match(TIME_REFERENCES);
   if (time) return `references time/date that is not verified ("${time[0]}")`;
   const circumstance = unsupportedCircumstance(text, facts);
   if (circumstance) return `describes match circumstances without evidence ("${circumstance}")`;
   const achievementProblem = checkAchievement(text, facts);
   if (achievementProblem) return achievementProblem;
+  if (facts.match?.competition === "playoff" && (STREAK_WORDS.test(text) || REPEAT_WORDS.test(text) || /\banother\b/i.test(text)
+    || /\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:straight|consecutive)\b/i.test(text)
+    || /\b(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\b/i.test(text)
+    || /\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:playoff\s+)?(?:wins|victories|losses|defeats)\b/i.test(text))) {
+    return "playoff-specific streak or repeat is not verified";
+  }
   if (STREAK_WORDS.test(text) && !facts.streak) return "claims a streak that is not confirmed by the known history";
   if (REPEAT_WORDS.test(text) && !facts.repeatPerformance) return "implies a repeat performance that is not verified";
   if (HISTORY_WORDS.test(text) && facts.recentResults.length === 0) return "references earlier matches but none are known";
@@ -230,6 +259,8 @@ export function validateGeneratedTweet(text: string, event: DetectedEvent, conte
 
   const numberProblem = groundNumbers(text, facts);
   if (numberProblem) return numberProblem;
+  const statProblem = groundPlayerMatchStats(text, facts);
+  if (statProblem) return statProblem;
 
   const reused = REUSED_EXAMPLE_JOKES.find(p => p.test(text));
   if (reused) return "reuses a joke from the personality examples";

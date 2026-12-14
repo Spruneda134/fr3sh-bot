@@ -1,5 +1,5 @@
 import type { ClubsProvider } from "./provider.interface.js";
-import type { ClubSnapshot, CompetitionType, Match, PlayerMatchStats } from "../types/index.js";
+import type { ClubSnapshot, CompetitionType, EaMemberStats, Match, PlayerMatchStats } from "../types/index.js";
 
 interface EaProviderOptions {
   baseUrl: string;
@@ -42,6 +42,51 @@ function str(value: unknown): string | undefined {
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function memberNumber(value: unknown, max?: number, integer = true): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const parsed = num(value);
+  if (parsed === undefined || parsed < 0 || (max !== undefined && parsed > max) || (integer && !Number.isSafeInteger(parsed))) {
+    throw new Error("EA members response contains an invalid statistic.");
+  }
+  return parsed;
+}
+
+export function mapMemberStats(payload: unknown): EaMemberStats[] {
+  const members = record(payload)?.members;
+  if (!Array.isArray(members)) throw new Error("EA members response has no members array.");
+  const seen = new Set<string>();
+  return members.map((value): EaMemberStats => {
+    const member = record(value);
+    const gamertag = str(member?.name);
+    if (!member || !gamertag) throw new Error("EA members response contains a member without a name.");
+    const key = gamertag.toLowerCase();
+    if (seen.has(key)) throw new Error("EA members response contains ambiguous duplicate member names.");
+    seen.add(key);
+    return {
+      gamertag,
+      characterName: str(member.proName),
+      appearances: memberNumber(member.gamesPlayed),
+      goals: memberNumber(member.goals),
+      assists: memberNumber(member.assists),
+      averageRating: memberNumber(member.ratingAve, 10, false),
+      playerOfTheMatch: memberNumber(member.manOfTheMatch),
+      cleanSheetsDefender: memberNumber(member.cleanSheetsDef),
+      cleanSheetsGoalkeeper: memberNumber(member.cleanSheetsGK),
+      winRate: memberNumber(member.winRate, 100, false),
+      shotSuccessRate: memberNumber(member.shotSuccessRate, 100, false),
+      passesMade: memberNumber(member.passesMade),
+      passSuccessRate: memberNumber(member.passSuccessRate, 100, false),
+      tacklesMade: memberNumber(member.tacklesMade),
+      tackleSuccessRate: memberNumber(member.tackleSuccessRate, 100, false),
+      redCards: memberNumber(member.redCards),
+      proPosition: memberNumber(member.proPos),
+      favoritePosition: str(member.favoritePosition),
+      proOverall: memberNumber(member.proOverall, 100),
+      raw: member
+    };
+  });
 }
 
 // Community-derived (not EA-documented) event id for interceptions.
@@ -146,6 +191,8 @@ export class EaProvider implements ClubsProvider {
       clubId: this.options.clubId,
       name: this.options.clubName ?? "Fr3sh FC",
       gamesPlayed: num(data.gamesPlayed),
+      leagueMatches: num(data.leagueAppearances),
+      playoffMatches: num(data.gamesPlayedPlayoff),
       wins: num(data.wins),
       draws: num(data.ties),
       losses: num(data.losses),
@@ -158,6 +205,14 @@ export class EaProvider implements ClubsProvider {
       promotions: num(data.promotions),
       relegations: num(data.relegations)
     };
+  }
+
+  async getMemberStats(): Promise<EaMemberStats[]> {
+    return mapMemberStats(await this.getJson("members/stats"));
+  }
+
+  async getMemberCareerStats(): Promise<EaMemberStats[]> {
+    return mapMemberStats(await this.getJson("members/career/stats"));
   }
 
   /** Read-only identity lookup via clubs/info; confirms the configured ID/platform belongs to the expected club. */
@@ -191,10 +246,15 @@ export class EaProvider implements ClubsProvider {
     const matches = new Map<string, Match>();
     for (const matchType of EA_MATCH_TYPES) {
       const payload = await this.getJson("clubs/matches", { matchType, maxResultCount: String(EA_MAX_RESULT_COUNT) });
-      if (!Array.isArray(payload)) continue;
+      if (!Array.isArray(payload)) throw new Error(`EA ${matchType} response is not a match list.`);
       for (const value of payload) {
         const match = this.normalize(value, COMPETITION_BY_TYPE[matchType]);
-        if (match) matches.set(match.id, match);
+        if (!match) throw new Error(`EA ${matchType} response contains an invalid match.`);
+        const existing = matches.get(match.id);
+        if (existing && existing.competitionType !== match.competitionType) {
+          throw new Error(`EA returned match ${match.id} for conflicting competition types.`);
+        }
+        matches.set(match.id, match);
       }
     }
     return [...matches.values()].sort((a, b) => a.completedAt.localeCompare(b.completedAt));

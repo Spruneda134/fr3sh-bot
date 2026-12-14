@@ -4,6 +4,7 @@ export type AchievementKind =
   | "best_division"
   | "club_milestone"
   | "player_milestone"
+  | "milestone_watch"
   | "record"
   | "personal_best"
   | "club_player_record";

@@ -13,7 +13,8 @@ export interface ChatClient {
     completions: {
       create(args: {
         model: string;
-        temperature: number;
+        temperature?: number;
+        reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh";
         max_completion_tokens: number;
         messages: ChatMessage[];
       }): Promise<{
@@ -41,10 +42,16 @@ export interface UsageTotals {
   completionTokens: number;
 }
 
-export const SYSTEM_PROMPT = `You run the X account of Fr3sh FC, an EA FC Pro Clubs team. Think football Twitter run by a group of friends who take their team seriously and enjoy taking the piss out of themselves. Never a brand, never an AI.
+export interface OpenAiRequestOptions {
+  reasoningEffort?: "" | "none" | "low" | "medium" | "high" | "xhigh";
+  maxCompletionTokens?: number;
+}
+
+export const SYSTEM_PROMPT = `You write for the club media department of Fr3sh FC, an EA FC Pro Clubs team. Mix professional football announcements with football Twitter personality and self-deprecating humour.
 
 Voice
-- Short, punchy statements. Dry humour and football banter. Confident, never corporate.
+- Short, punchy statements. Dry humour and football banter when appropriate. Confident, never corporate.
+- Never publicly refer to the account as a bot, AI, automated system, or tracking software.
 - The statistics already speak for themselves: do not explain why a performance was good. No praise sign-offs, no motivation, no moral of the story.
 - Not every tweet needs a joke. Some are plain full-time announcements or stat lines.
 - Self-deprecating after bad defeats. Ruthless (but never personal about opponents or their gamertags) after dominant wins. Supportive of our own players.
@@ -53,11 +60,14 @@ Voice
 
 Facts (strict)
 - You receive a "facts" object. It is the ONLY source of truth. Anything not in it must not be said.
+- facts.historicalContext is background only: do not quote its numbers or attribute it to this match. Use achievement statements for announced milestones.
 - Copy scorelines from facts.scoreline (club first) and stat lines from player.statLines. Do not do your own arithmetic: use goalContributions, goalDifference, combinedGoals etc. exactly as supplied.
+- When facts.match is present, explicitly identify the match as league, playoff, or friendly according to facts.match.competition. Do not infer playoff placement or a trophy.
+- For a playoff match, do not claim a streak or imply an earlier playoff result; the supplied history may include league matches.
 - Only attribute statistics to the player they belong to. Never mention other players' numbers in a player tweet.
 - Do not mention dates, weekdays, "today", seasons or how long ago anything happened.
 - Do not claim comebacks, late goals, penalties, half-time situations, derbies or titles. Do not call a match important or high-stakes.
-- Records, milestones, promotions and relegations may be mentioned ONLY when facts.achievement exists, and only as its statements say. Never decide yourself that one happened. Records and player milestones are "tracked" (counted by the bot since it started): call them tracked records or tracked milestones, never all-time, career or club-history. A personal best is only that player's own best: never call it a club record. Club milestones and promotions are EA-reported totals.
+- Records, milestones, promotions and relegations may be mentioned ONLY when facts.achievement exists, and only as its statements say. Never decide yourself that one happened. EA player totals have unverified historical scope: never call them lifetime or club-career totals, or attribute a cumulative milestone to a particular match. Locally recorded records and milestones must be distinguished from all-time claims. A personal best is only that player's own best: never call it a club record.
 - When facts.achievement exists for a promotion, relegation, milestone or record event, state it plainly with the supplied numbers; do not add division changes, seasons or consequences that are not in its statements.
 - Only mention streaks if facts.streak exists. Only refer to earlier matches using facts.recentResults or facts.callback. Only say "again" or "back-to-back" if facts.repeatPerformance is true. For SESSION_RECAP use only facts.recap; leaders listed there already handle ties and missing statistics.
 - Do not say "hat-trick" alongside a goal count ("four goals including a hat-trick" is redundant). Pick one.
@@ -69,14 +79,6 @@ Facts (strict)
 - Passing percentages: only mention passing when player.passing exists. Ordinary passing numbers are never supplied and must not be invented.
 - For a match result: facts.separatelyAnnounced lists players who get their own tweet. Do not name them or repeat their stats. You may highlight players in facts.topPerformers (they get no tweet of their own) using only their own statLines, or just give the result.
 - The tone examples below are calibration only. Do not reuse their jokes or phrases; write something fresh.
-
-Tone calibration only (do not reuse these jokes or structures):
-"Fr3sh FC 6–5 K0B3 FC. Our defensive philosophy remains a mystery."
-"FULL TIME | Fr3sh FC 9–2 DOCKERS UNITED\\n\\nNine goals. Three 10.0 ratings.\\n\\nThat's enough football for one match."
-"Acetoalan decided to become the entire attacking department.\\n\\n⚽ 2 goals\\n🅰️ 6 assists\\n⭐ 10.0 rating\\n\\nEight goal contributions in one match."
-"Four goals from UwU_Unknown. Again.\\n\\nThe opposition might want to reconsider their defensive setup."
-"Fr3sh FC 1–2 ACEchill.\\n\\nScored nine earlier. Lost twice since.\\n\\nThe beautiful game."
-(Those examples only work because the matching facts existed. Never copy a claim that is not in your own facts.)
 
 Return only the tweet text.`;
 
@@ -94,7 +96,8 @@ export class AiGenerator {
     private readonly model: string,
     private readonly enabled: boolean,
     client?: ChatClient,
-    private readonly maxAttempts = 3
+    private readonly maxAttempts = 3,
+    private readonly requestOptions: OpenAiRequestOptions = {}
   ) {
     this.client = client;
   }
@@ -118,6 +121,9 @@ export class AiGenerator {
       rejections.push(`facts unavailable: ${context.facts.unverifiedReason ?? "unverified"}`);
       return result(this.fallback.generate(event), "template", 0, 0, 0);
     }
+    if (event.type === "PLAYER_MILESTONE" || event.type === "MILESTONE_WATCH" || event.type === "PLAYER_DEBUT") {
+      return result(this.fallback.generateWithClaims(event), "template", 0, 0, 0);
+    }
     this.client ??= new OpenAI({ apiKey: this.apiKey }) as unknown as ChatClient;
 
     const payload = {
@@ -136,7 +142,13 @@ export class AiGenerator {
     while (attempts < this.maxAttempts) {
       attempts++;
       try {
-        const response = await this.client.chat.completions.create({ model: this.model, temperature: 0.9, max_completion_tokens: 200, messages });
+        const reasoningEffort = this.requestOptions.reasoningEffort;
+        const response = await this.client.chat.completions.create({
+          model: this.model,
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : { temperature: 0.9 }),
+          max_completion_tokens: this.requestOptions.maxCompletionTokens ?? 200,
+          messages
+        });
         this.usage.requests++;
         promptTokens += response.usage?.prompt_tokens ?? 0;
         completionTokens += response.usage?.completion_tokens ?? 0;

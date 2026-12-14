@@ -20,6 +20,7 @@ export function isMajorPlayerMilestone(claim: AchievementClaim, config: Performa
 
 /** Why an individual performance is exempt from the per-match cap, or undefined when it is ordinary. */
 export function exemptionReason(event: DetectedEvent, config: PerformanceConfig): string | undefined {
+  if (event.type === "PLAYER_DEBUT") return "player debut";
   if (event.type === "EXTRAORDINARY_GOALSCORING" || event.type === "EXTRAORDINARY_GOALKEEPING") return "extraordinary performance";
   const assists = known(event.data.assists);
   if (assists !== undefined && assists >= config.assists.extraordinaryPlaymaking) return "extraordinary playmaking";
@@ -104,7 +105,7 @@ export function applyAnnouncementPolicy(events: DetectedEvent[], config: Perform
   const unique = out.filter(e => (seen.has(e.id) ? false : (seen.add(e.id), true)));
   // The result tweet must not repeat stats of players who get their own announcement.
   const announcedPlayerIds = unique
-    .filter(e => PERFORMANCE_TYPES.has(e.type) && !e.suppressedReason && e.data.playerId !== undefined)
+    .filter(e => (PERFORMANCE_TYPES.has(e.type) || e.type === "PLAYER_DEBUT") && !e.suppressedReason && e.data.playerId !== undefined)
     .map(e => String(e.data.playerId))
     .sort();
   return unique.map(e => {

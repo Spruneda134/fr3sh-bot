@@ -8,7 +8,8 @@ const ACHIEVEMENT_HEADERS: Record<string, string> = {
   CLUB_BEST_DIVISION: "NEW HIGHEST DIVISION",
   CLUB_MILESTONE: "MILESTONE",
   RECORD_BROKEN: "RECORD",
-  PLAYER_MILESTONE: "MILESTONE"
+  PLAYER_MILESTONE: "MILESTONE",
+  MILESTONE_WATCH: "MILESTONE WATCH"
 };
 
 interface TextData {
@@ -96,14 +97,39 @@ export class TemplateGenerator {
     return text;
   }
 
-  generate(event: DetectedEvent): string {
+  private generateBody(event: DetectedEvent): string {
     const data = event.data as TextData;
     const club = String(data.clubName ?? "Fr3sh FC");
     const opponent = String(data.opponentName ?? "the opposition");
     const score = `${String(data.clubScore)}-${String(data.opponentScore)}`;
 
+    if (event.type === "PLAYER_DEBUT") {
+      const title = data.debutKind === "confirmed" ? "DEBUT" : "FIRST RECORDED COMPETITIVE APPEARANCE";
+      const passing = data.passing as { accuracyPercent?: number; attempts?: number } | undefined;
+      const stats = [
+        typeof data.goals === "number" && data.goals > 0 ? plural(data.goals, "goal") : undefined,
+        typeof data.assists === "number" && data.assists > 0 ? plural(data.assists, "assist") : undefined,
+        typeof data.saves === "number" && data.saves > 0 ? plural(data.saves, "save") : undefined,
+        data.cleanSheet === true ? "clean sheet" : undefined,
+        typeof data.rating === "number" ? `${data.rating.toFixed(1)} rating` : undefined,
+        passing?.accuracyPercent !== undefined && passing.attempts !== undefined
+          ? `${passing.accuracyPercent}% passing from ${passing.attempts} attempts` : undefined
+      ].filter((value): value is string => value !== undefined);
+      const titleLine = `${title} | ${String(data.username ?? "Player")}`;
+      const scoreLine = `${club} ${score} ${opponent}`;
+      let body = `${titleLine}\n${scoreLine}`;
+      for (const stat of stats) {
+        const next = `${body}\n${stat}`;
+        if (validateTweet(`${String(data.competitionType ?? "").toUpperCase()} | ${next}`)) body = next;
+      }
+      if (!validateTweet(`${String(data.competitionType ?? "").toUpperCase()} | ${body}`)) body = `${titleLine}\n${club} ${score}`;
+      return body;
+    }
     if (event.type in PLAYER_HEADLINES) return this.generatePlayer(event, data, club, opponent, score);
 
+    if (event.type === "MATCH_WIN" && data.competitionType === "playoff") {
+      return `FULL TIME | ${club} ${score} ${opponent}\n\nA playoff win for ${club}.`;
+    }
     if (event.type === "MATCH_WIN") {
       const templates = [
         `FULL TIME | ${club} ${score}\n\nThree points secured.`,
@@ -129,16 +155,25 @@ export class TemplateGenerator {
     }
     if (event.type === "WINNING_STREAK") {
       const unbeaten = typeof data.unbeaten === "number" ? ` Unbeaten in ${String(data.unbeaten)}.` : "";
-      return `${club} have now won ${String(data.wins)} in a row.${unbeaten}`;
+      const scope = data.competitionType === "playoff" ? " overall" : "";
+      return `${club} have now won ${String(data.wins)} in a row${scope}.${unbeaten}`;
     }
-    if (event.type === "LOSING_STREAK") return `${club} have lost ${String(data.losses)} in a row.`;
-    if (event.type === "UNBEATEN_STREAK") return `${club} are unbeaten in their last ${String(data.unbeaten)} matches.`;
+    if (event.type === "LOSING_STREAK") return `${club} have lost ${String(data.losses)} in a row${data.competitionType === "playoff" ? " overall" : ""}.`;
+    if (event.type === "UNBEATEN_STREAK") return `${club} are unbeaten in their last ${String(data.unbeaten)} matches${data.competitionType === "playoff" ? " overall" : ""}.`;
     if (event.type === "SESSION_RECAP") return this.generateRecap(data, club);
     if (ACHIEVEMENT_HEADERS[event.type]) {
       const claims = parseClaims(event.data) ?? [];
       if (claims.length > 0) return `${ACHIEVEMENT_HEADERS[event.type]}\n\n${claims.map(c => describeClaim(c, club)).join("\n")}`;
     }
     return `${club} achievement confirmed: ${event.type.replaceAll("_", " ").toLowerCase()}`;
+  }
+
+  generate(event: DetectedEvent): string {
+    const body = this.generateBody(event);
+    if (!event.matchId) return body;
+    const competition = event.data.competitionType;
+    if (competition !== "league" && competition !== "playoff" && competition !== "friendly") return body;
+    return `${competition.toUpperCase()} | ${body}`;
   }
 
   /** Template text, with verified achievement statements appended when they fit in one tweet. */

@@ -1,10 +1,10 @@
 import { CLUB_PLAYER_RECORD_PERSONAL_KEY, MILESTONE_LABELS, PLAYER_MILESTONE_LABELS, RECORD_KEYS, type AchievementClaim, type AchievementKind } from "../events/achievement-types.js";
 import type { Match } from "../types/index.js";
 
-const KINDS: AchievementKind[] = ["promotion", "relegation", "best_division", "club_milestone", "player_milestone", "record", "personal_best", "club_player_record"];
+const KINDS: AchievementKind[] = ["promotion", "relegation", "best_division", "club_milestone", "player_milestone", "milestone_watch", "record", "personal_best", "club_player_record"];
 
 /** Claims the bot derived itself; they must be labelled as tracked and are never EA-reported totals. */
-const TRACKED_KINDS: AchievementKind[] = ["record", "personal_best", "club_player_record", "player_milestone"];
+const TRACKED_KINDS: AchievementKind[] = ["record", "personal_best", "club_player_record"];
 const PLAYER_KINDS: AchievementKind[] = ["player_milestone", "personal_best", "club_player_record"];
 
 const RECORD_LABELS: Record<string, string> = {
@@ -54,8 +54,10 @@ export function parseClaims(data: Record<string, unknown>): AchievementClaim[] |
     if (!optionalNumber(raw.previous) || !optionalNumber(raw.delta) || !optionalNumber(raw.threshold) || !optionalNumber(raw.division)) return null;
     // Locally tracked statistics may never be presented as EA-reported totals, or the reverse.
     const tracked = TRACKED_KINDS.includes(raw.kind as AchievementKind);
-    if (tracked !== (raw.scope === "bot_tracked")) return null;
+    if (tracked && raw.scope !== "bot_tracked") return null;
+    if (!tracked && raw.kind !== "player_milestone" && raw.scope !== "ea_reported") return null;
     if (PLAYER_KINDS.includes(raw.kind as AchievementKind) && (typeof raw.playerId !== "string" || typeof raw.username !== "string")) return null;
+    if (raw.kind === "milestone_watch" && raw.playerId !== undefined && typeof raw.username !== "string") return null;
     claims.push(raw as unknown as AchievementClaim);
   }
   return claims;
@@ -86,11 +88,18 @@ function describe(claim: AchievementClaim, club: string): { statement: string; n
       add(claim.threshold);
       return { statement: `${club} reached ${claim.threshold} ${MILESTONE_LABELS[claim.metric] ?? claim.metric} (EA-reported club total).`, numbers };
     case "player_milestone":
-      add(claim.threshold);
+      add(claim.threshold, claim.value);
       return {
-        statement: `${claim.username} reached ${claim.threshold} ${PLAYER_MILESTONE_LABELS[claim.metric] ?? claim.metric} in matches tracked by the bot (not an all-time total).`,
+        statement: claim.scope === "ea_reported"
+          ? `${claim.username} has reached ${claim.threshold} ${PLAYER_MILESTONE_LABELS[claim.metric] ?? claim.metric}. EA reports ${claim.value} in total.`
+          : `Tracked milestone: ${claim.username} reached ${claim.threshold} ${PLAYER_MILESTONE_LABELS[claim.metric] ?? claim.metric} in recorded matches.`,
         numbers
       };
+    case "milestone_watch": {
+      add(claim.value, claim.threshold);
+      const label = claim.playerId ? PLAYER_MILESTONE_LABELS[claim.metric] : MILESTONE_LABELS[claim.metric];
+      return { statement: `${claim.username ?? club}: ${claim.value} ${label ?? claim.metric}, with ${claim.threshold} in sight.`, numbers };
+    }
     case "record": {
       add(claim.value, claim.previous);
       const label = RECORD_LABELS[claim.metric] ?? claim.metric;
@@ -125,7 +134,7 @@ export function achievementFacts(claims: AchievementClaim[], club: string): Achi
     if (!facts.kinds.includes(claim.kind)) facts.kinds.push(claim.kind);
     facts.statements.push(statement);
     if (claim.scope === "bot_tracked") facts.requiresTrackedLabel = true;
-    if (claim.kind === "club_milestone" || claim.kind === "player_milestone") facts.thresholds.push(claim.threshold ?? claim.value);
+    if (claim.kind === "club_milestone" || claim.kind === "player_milestone" || claim.kind === "milestone_watch") facts.thresholds.push(claim.threshold ?? claim.value);
     if (claim.username) {
       const key = claim.username.toLowerCase();
       facts.playerNumbers[key] = [...(facts.playerNumbers[key] ?? []), ...numbers];

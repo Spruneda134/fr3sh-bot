@@ -1,4 +1,4 @@
-import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
+import type { ClubSnapshot, DetectedEvent, EaMemberStats, GamingSession, Match } from "../types/index.js";
 
 export type PollMode = "INACTIVE" | "PEAK" | "ACTIVE";
 export type QueueStatus = "pending" | "processing" | "published" | "retrying" | "failed" | "skipped" | "requires_review" | "expired";
@@ -146,6 +146,84 @@ export interface BaselineResult {
   baselineEstablishedAt: string;
 }
 
+export interface EaPlayerIdentity {
+  playerId: string;
+  gamertag: string;
+  characterName?: string;
+  active: boolean;
+  trusted: Partial<EaMemberStats>;
+  milestoneBasis: Partial<Record<"appearances" | "goals" | "assists", number>>;
+  watchTargets: Partial<Record<"appearances" | "goals" | "assists", number>>;
+}
+
+export interface EaMemberState {
+  revision: string | null;
+  lastPollAt?: string;
+  candidates: Array<{ playerId: string; gamertag: string }>;
+  identities: EaPlayerIdentity[];
+}
+
+export interface EaMemberPollInput {
+  at: string;
+  expectedRevision: string | null;
+  memberStats?: EaMemberStats[];
+  careerStats?: EaMemberStats[];
+  errors: string[];
+  identities: EaPlayerIdentity[];
+  events: EventWithText[];
+  ttlMinutes: number;
+}
+
+export interface PlayerDebutEvidence {
+  baselineAt?: string;
+  firstSeenAt?: string;
+  latestAt?: string;
+  highestAppearances?: number;
+  newMember: boolean;
+  nameCollision: boolean;
+  present: boolean;
+  returned: boolean;
+  matchVerified: boolean;
+  performanceQueued: boolean;
+  previouslyPlayed: boolean;
+}
+
+export interface CoverageGap {
+  id: string;
+  startAt: string;
+  endAt: string;
+  status: "pending" | "confirmed";
+  missingMatches?: number;
+  evidence?: "window" | "counter";
+}
+
+export interface SyncDiscrepancy {
+  subject: string;
+  metric: string;
+  eaDelta: number;
+  archivedDelta: number;
+  scope: "club" | "player";
+}
+
+export interface SyncState {
+  revision: number;
+  lastMatchAt?: string;
+  lastClubAt?: string;
+  lastMemberAt?: string;
+  lastFullAt?: string;
+  consecutiveFailures: number;
+  clubAnchor?: { at: string; snapshot: ClubSnapshot; settled?: boolean };
+  memberAnchor?: { at: string; identities: EaPlayerIdentity[] };
+  candidate?: { startAt: string; firstSeenAt: string; signature: string; deficit: number };
+  discrepancies: SyncDiscrepancy[];
+  gaps: CoverageGap[];
+  clubGames?: number;
+  latestClub?: ClubSnapshot;
+  warnings?: string[];
+  clubWarnings?: string[];
+  memberUnavailable?: boolean;
+}
+
 export interface BotRepository {
   readonly kind: "memory" | "supabase";
   /** Throws if the backing store is unreachable. */
@@ -162,7 +240,8 @@ export interface BotRepository {
   /** Atomically stores events + queue items + session + state and marks the match processed. */
   completeMatch(input: CompleteMatchInput): Promise<{ already: boolean; events: number; queued: number }>;
   saveSession(session: GamingSession): Promise<void>;
-  enqueueEvent(event: DetectedEvent, text: string, options?: { sessionId?: string; ttlMinutes?: number }): Promise<boolean>;
+  enqueueEvent(event: EventWithText, text: string, options?: { sessionId?: string; ttlMinutes?: number }): Promise<boolean>;
+  hasEvent(eventId: string): Promise<boolean>;
   recentTweets(limit?: number): Promise<string[]>;
   claimTweet(options: ClaimOptions): Promise<ClaimResult>;
   markPublishStarted(queueId: string, workerId: string): Promise<boolean>;
@@ -182,6 +261,12 @@ export interface BotRepository {
   getRecords(): Promise<RecordRow[]>;
   upsertRecord(input: RecordUpdate): Promise<boolean>;
   getCareerStats(): Promise<CareerStatsRow[]>;
+  getEaMemberState(): Promise<EaMemberState>;
+  processEaMemberPoll(input: EaMemberPollInput): Promise<{ saved: boolean; stale: boolean; events: number; queued: number }>;
+  getPlayerDebutEvidence(playerId: string, matchId: string, gamertag: string, characterName: string): Promise<PlayerDebutEvidence>;
+  getSyncState(): Promise<SyncState>;
+  saveSyncState(state: SyncState): Promise<boolean>;
+  getMatchesBetween(start: string, end: string): Promise<Match[]>;
   getStatus(): Promise<Record<string, unknown>>;
 }
 

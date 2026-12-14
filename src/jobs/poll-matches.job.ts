@@ -1,5 +1,5 @@
 import type { ClubsProvider } from "../providers/provider.interface.js";
-import type { BotRepository, EventWithText, PersistedState, StoredSnapshot } from "../database/repository.js";
+import type { BotRepository, CoverageGap, EaMemberState, EventWithText, PersistedState, StoredSnapshot, SyncState } from "../database/repository.js";
 import { performanceConfigFromEnv } from "../config/performance.js";
 import { applyAnnouncementPolicy } from "../events/announcement-policy.js";
 import { attributeClubChanges, summarizeSession } from "../services/session-recap.js";
@@ -7,16 +7,20 @@ import { BaselineRequiredError } from "../database/repository.js";
 import type { Env } from "../config/env.js";
 import { achievementConfigFromEnv, type AchievementConfig } from "../config/achievements.js";
 import { EventEngine } from "../events/event-engine.js";
-import { evaluateSnapshot, type PlayerTotals } from "../events/club-achievements.js";
-import { mergeMatchAchievements } from "../events/match-achievements.js";
-import { applyMatchToTotals, totalsBeforePending } from "../events/player-milestones.js";
+import { evaluateSnapshot } from "../events/club-achievements.js";
+import { clubMilestoneWatches } from "../events/milestone-watch.js";
 import { evaluateRecords, recordKey, seedRecords, type RecordBook } from "../events/records.js";
 import { AiGenerator, type ChatClient } from "../generation/ai.generator.js";
-import { EaHttpError } from "../providers/ea.provider.js";
-import { buildGenerationContext } from "../generation/context.js";
+import { EaHttpError, type EaProvider } from "../providers/ea.provider.js";
+import { buildGenerationContext, type ContextInput } from "../generation/context.js";
+import { characterOverrides, evaluateMembers, publicCopyProblem, publicMatches, publicPlayerNames, safeRecentTweets } from "../services/ea-members.js";
 import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
 import { SessionsService } from "../services/sessions.service.js";
 import { determineMode, getPollingInterval } from "../scheduler/adaptive-scheduler.js";
+import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, intersectsGap, possibleGap, reconcileClub } from "../services/reconciliation.js";
+import { debutConfirmations, eligibleDebut, makeDebutEvent } from "../services/player-debut.js";
+import { validateTweet } from "../generation/template.generator.js";
+import type { PlayerMatchStats } from "../types/index.js";
 
 export interface PollOutcome {
   retrieved: number;
@@ -26,15 +30,17 @@ export interface PollOutcome {
   backoffUntil?: string;
   /** Set when the club snapshot step failed; match processing is unaffected. */
   snapshotError?: string;
+  memberWarnings?: string[];
+  publicWarnings?: string[];
 }
 
 /** Event types that are only announced when their claims verify against stored data. */
 const VERIFIED_ONLY_TYPES = new Set([
   "CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE",
-  "WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK"
+  "WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK", "PLAYER_DEBUT"
 ]);
 
-const TRACKED_SNAPSHOT_FIELDS = ["division", "promotions", "relegations", "highestDivision", "gamesPlayed", "wins", "goalsFor", "cleanSheets"] as const;
+const TRACKED_SNAPSHOT_FIELDS = ["division", "promotions", "relegations", "highestDivision", "gamesPlayed", "leagueMatches", "playoffMatches", "wins", "draws", "losses", "goalsFor", "goalsAgainst", "cleanSheets"] as const;
 
 const sameTracked = (a: ClubSnapshot, b: ClubSnapshot) => TRACKED_SNAPSHOT_FIELDS.every(field => a[field] === b[field]);
 
@@ -52,6 +58,7 @@ const EMPTY: PollOutcome = { retrieved: 0, newMatches: 0, events: 0, queued: 0 }
 
 export class PollMatchesJob {
   private running = false;
+  private startupReconciliation = true;
   private lastDetectedMatchAt?: string;
   private mode: PersistedState["mode"] = "INACTIVE";
 
@@ -85,27 +92,74 @@ export class PollMatchesJob {
         return { ...EMPTY, backoffUntil: state.backoffUntil };
       }
 
+      const syncBefore = await this.repository.getSyncState();
+      const previouslyArchived = await this.repository.getMatches(200);
       const retrieved = await this.provider.getRecentMatches();
       const inserted = await this.repository.ingestMatches(retrieved.filter(m => m.completed));
       const pending = await this.repository.listPendingMatches();
 
       const performance = performanceConfigFromEnv(this.env);
       const engine = new EventEngine({ postFriendlyMatches: this.env.POST_FRIENDLY_MATCHES, clubName: this.env.CLUB_NAME, performance });
-      const generator = new AiGenerator(this.env.OPENAI_API_KEY, this.env.OPENAI_MODEL, this.env.AI_GENERATION_ENABLED, this.options.chatClient);
+      const generator = new AiGenerator(this.env.OPENAI_API_KEY, this.env.OPENAI_MODEL, this.env.AI_GENERATION_ENABLED, this.options.chatClient, 3, {
+        reasoningEffort: this.env.OPENAI_REASONING_EFFORT,
+        maxCompletionTokens: this.env.OPENAI_MAX_COMPLETION_TOKENS
+      });
       const sessions = new SessionsService(this.env.ACTIVE_SESSION_TIMEOUT_MINUTES);
       const achievements = achievementConfigFromEnv(this.env);
       const eligibility = { postFriendlyMatches: this.env.POST_FRIENDLY_MATCHES };
       const division = generator.isActive && (pending.length > 0 || achievements.enabled) ? await this.currentDivision() : undefined;
+      const activeWindowMs = this.env.ACTIVE_SESSION_TIMEOUT_MINUTES * 60_000;
+      const active = pending.some(match => {
+        const age = now.getTime() - Date.parse(match.completedAt);
+        return age >= 0 && age <= activeWindowMs;
+      }) || Boolean(state.session?.active && state.lastDetectedMatchAt
+        && now.getTime() - Date.parse(state.lastDetectedMatchAt) <= activeWindowMs);
+      const beforeMembers = this.env.PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED && pending.length > 0
+        ? await this.repository.getEaMemberState() : undefined;
+      const needsIdentity = beforeMembers && pending.some(match => inserted.includes(match.id)
+        && match.competitionType !== "friendly" && now.getTime() >= Date.parse(match.completedAt)
+        && now.getTime() - Date.parse(match.completedAt) < this.env.MAX_TWEET_AGE_MINUTES * 60_000
+        && match.playerStats.some(player => !beforeMembers.identities.some(identity => identity.playerId === player.playerId)));
+      const memberResult = await this.processEaMembers(now, achievements, generator, division, active,
+        (!syncBefore.lastMemberAt && !syncBefore.memberUnavailable) || Boolean(needsIdentity && !syncBefore.memberUnavailable));
+      const memberState = memberResult.state;
+      const names = publicPlayerNames(memberState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
+      const historicalSnapshots = await this.repository.getSnapshots(20);
+      const publicWarnings: string[] = [];
+      const confirmations = debutConfirmations(this.env.PLAYER_DEBUT_CONFIRMATIONS);
       let session: GamingSession | undefined = state.session;
       let lastDetected = state.lastDetectedMatchAt;
-      let eventCount = 0;
-      let queuedCount = 0;
+      let eventCount = memberResult.events;
+      let queuedCount = memberResult.queued;
+
+      let snapshotError: string | undefined;
+      let clubResult: Awaited<ReturnType<PollMatchesJob["processClubSnapshot"]>> | undefined;
+      try {
+        clubResult = await this.processClubSnapshot(achievements, generator, division, memberState, names, now);
+        eventCount += clubResult.events;
+        queuedCount += clubResult.queued;
+      } catch (error) {
+        snapshotError = error instanceof Error ? error.message : "Club snapshot step failed";
+      }
+      const sync = await this.reconcile({
+        previous: syncBefore, now, activationAt: state.activationAt, retrieved, previouslyArchived,
+        club: clubResult?.latest, clubAnomalies: clubResult?.anomalies ?? [], members: memberState,
+        memberSuccess: memberResult.success, memberAttempted: memberResult.attempted, memberFailed: memberResult.failed,
+        failed: Boolean(snapshotError),
+        memberWarnings: memberResult.warnings, memberSupported: memberResult.supported,
+        previousSnapshot: historicalSnapshots[0], recovered: state.consecutiveFailures > 0
+      });
+      if (session) {
+        const coverageIncomplete = intersectsGap(session.startAt, session.endAt ?? now.toISOString(), sync.gaps);
+        if (Boolean(session.coverageIncomplete) !== coverageIncomplete) {
+          session = { ...session, coverageIncomplete };
+          await this.repository.saveSession(session);
+        }
+      }
 
       let recordBook: RecordBook = new Map();
-      let totals = new Map<string, PlayerTotals>();
       if (achievements.enabled && pending.length > 0) {
-        recordBook = await this.loadRecordBook(pending, eligibility);
-        totals = totalsBeforePending(await this.repository.getCareerStats(), pending);
+        recordBook = await this.loadRecordBook(pending, eligibility, sync.gaps);
       }
 
       for (const match of pending) {
@@ -116,40 +170,58 @@ export class PollMatchesJob {
           if (closed && closed !== session) {
             session = closed;
             await this.repository.saveSession(session);
-            queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division);
+            queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division, memberState, names, publicWarnings, sync.gaps, now);
           }
           // Friendlies still show the account is being played, but only count toward session statistics when posted.
           if (match.competitionType !== "friendly" || this.env.POST_FRIENDLY_MATCHES) session = sessions.update(session, match, now);
+          if (session) session = { ...session, coverageIncomplete: intersectsGap(session.startAt, session.endAt ?? now.toISOString(), sync.gaps) };
           lastDetected = now.toISOString();
         }
 
         const known = await this.repository.getMatches();
-        const recentTweets = await this.repository.recentTweets(8);
+        const contiguous = historyAfterGaps(known, match.completedAt, sync.gaps);
+        const publicKnown = publicMatches(contiguous, names);
+        const recentTweets = safeRecentTweets(await this.repository.recentTweets(8), memberState, names);
         // Only matches up to and including this one are used, so a later pending match never shapes this streak.
-        let detected: DetectedEvent[] = [...engine.detect(match), ...engine.detectStreaks(match, known)];
+        const detected: DetectedEvent[] = [...engine.detect(match), ...engine.detectStreaks(match, contiguous)];
+        if (this.env.PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED && age >= 0 && age < this.env.MAX_TWEET_AGE_MINUTES * 60_000) {
+          for (const player of match.playerStats) {
+            const performanceEvent = detected.find(event => event.data.playerId === player.playerId);
+            const debut = await this.createDebutEvent(player, match, memberState, names, sync.gaps, confirmations, performanceEvent);
+            if (!debut) continue;
+            if (performanceEvent) detected.splice(detected.indexOf(performanceEvent), 1);
+            detected.push(debut);
+          }
+        }
         const recordUpdates: Array<{ scope: "club" | "player"; playerId?: string; key: string; value: number; matchId: string; achievedAt: string }> = [];
         if (achievements.enabled) {
           const evaluation = evaluateRecords({
             book: recordBook,
             match,
-            history: known.filter(m => m.completedAt <= match.completedAt),
+            history: contiguous.filter(m => m.completedAt <= match.completedAt),
             config: achievements,
             options: eligibility
           });
           recordUpdates.push(...evaluation.updates.map(u => (u.scope === "club" ? { ...u, playerId: undefined } : u)));
-          const announce = match.completed && (match.competitionType !== "friendly" || this.env.POST_FRIENDLY_MATCHES);
-          const milestones = applyMatchToTotals(totals, match, achievements, announce);
-          detected = mergeMatchAchievements({
-            events: detected,
-            match,
-            clubName: this.env.CLUB_NAME,
-            recordBreaks: evaluation.breaks,
-            milestones
-          });
         }
+        const publicEvents = detected.map(event => {
+          if (event.data.playerId === undefined) return event;
+          const name = names.get(String(event.data.playerId));
+          return {
+            ...event,
+            data: { ...event.data, username: name ?? "Unavailable player" },
+            ...(!name ? { suppressedReason: "character name unavailable or identity ambiguous" } : {})
+          };
+        });
         const siblings: string[] = [];
         const events: EventWithText[] = [];
-        for (const event of applyAnnouncementPolicy(detected, performance)) {
+        const expired = age >= this.env.MAX_TWEET_AGE_MINUTES * 60_000;
+        for (const original of applyAnnouncementPolicy(publicEvents, performance)) {
+          const event = { ...original, data: { ...original.data, competitionType: match.competitionType } };
+          if (expired) {
+            events.push({ ...event, matchId: event.matchId ?? match.id, suppressedReason: "match announcement is too old" });
+            continue;
+          }
           if (event.suppressedReason) {
             // Still recorded (with its reason) so verified achievements are never lost, but never written or queued.
             events.push({ ...event, matchId: event.matchId ?? match.id });
@@ -158,14 +230,22 @@ export class PollMatchesJob {
           const context = buildGenerationContext({
             event,
             clubName: this.env.CLUB_NAME,
-            matches: known,
+            matches: publicKnown,
             currentDivision: division,
             recentTweets,
-            otherTweetsThisMatch: siblings
+            otherTweetsThisMatch: siblings,
+            historical: this.historicalContext(memberState, names, historicalSnapshots)
           });
           // An achievement that cannot be verified against stored data is never announced.
           if (VERIFIED_ONLY_TYPES.has(event.type) && !context.facts.verified) continue;
           const text = (await generator.generateDetailed(event, context)).text;
+          const problem = publicCopyProblem(text, memberState, names)
+            ?? (event.type === "PLAYER_DEBUT" && !validateTweet(text) ? "debut announcement exceeds the publication limit" : undefined);
+          if (problem) {
+            publicWarnings.push(problem);
+            events.push({ ...event, matchId: event.matchId ?? match.id, suppressedReason: problem });
+            continue;
+          }
           siblings.push(text);
           events.push({ ...event, matchId: event.matchId ?? match.id, text });
         }
@@ -175,20 +255,34 @@ export class PollMatchesJob {
           records: recordUpdates,
           session,
           lastDetectedMatchAt: lastDetected,
-          ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES
+          ttlMinutes: Math.max(0, Math.floor(this.env.MAX_TWEET_AGE_MINUTES - Math.max(0, age) / 60_000))
         });
         eventCount += result.events;
         queuedCount += result.queued;
       }
 
-      let snapshotError: string | undefined;
-      if (achievements.enabled) {
-        try {
-          const snapshot = await this.processClubSnapshot(achievements, generator, division);
-          eventCount += snapshot.events;
-          queuedCount += snapshot.queued;
-        } catch (error) {
-          snapshotError = error instanceof Error ? error.message : "Club snapshot step failed";
+      if (this.env.PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED && (memberResult.success || Object.keys(confirmations).length > 0)) {
+        const known = await this.repository.getMatches(200);
+        const pendingIds = new Set(pending.map(match => match.id));
+        for (const match of known) {
+          if (pendingIds.has(match.id)) continue;
+          const age = now.getTime() - Date.parse(match.completedAt);
+          if (age < 0 || age >= this.env.MAX_TWEET_AGE_MINUTES * 60_000) continue;
+          for (const player of match.playerStats) {
+            if (!memberResult.success && confirmations[player.playerId] !== match.id) continue;
+            const performanceEvent = engine.detect(match).find(event => event.data.playerId === player.playerId);
+            const event = await this.createDebutEvent(player, match, memberState, names, sync.gaps, confirmations, performanceEvent, true);
+            if (!event) continue;
+            const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: publicMatches(known, names),
+              historical: this.historicalContext(memberState, names, historicalSnapshots) });
+            if (!context.facts.verified) continue;
+            const text = (await generator.generateDetailed(event, context)).text;
+            const problem = publicCopyProblem(text, memberState, names) ?? (!validateTweet(text) ? "debut announcement exceeds the publication limit" : undefined);
+            if (problem) { publicWarnings.push(problem); continue; }
+            const queued = await this.repository.enqueueEvent({ ...event, dependsOnEventId: `match-result:${match.id}` }, text,
+              { ttlMinutes: Math.floor(this.env.MAX_TWEET_AGE_MINUTES - age / 60_000) });
+            if (queued) { eventCount++; queuedCount++; }
+          }
         }
       }
 
@@ -197,14 +291,19 @@ export class PollMatchesJob {
         session = expired;
         await this.repository.saveSession(session);
       }
-      queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division);
+      queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division, memberState, names, publicWarnings, sync.gaps, now);
       if (session?.active) lastDetected ??= now.toISOString();
       const mode = determineMode(now, this.pollingConfig(lastDetected));
       await this.repository.saveState({ mode, lastDetectedMatchAt: lastDetected, backoffUntil: null, consecutiveFailures: 0 });
       this.mode = mode;
       this.lastDetectedMatchAt = lastDetected;
       await this.repository.recordRun({ outcome: "success", retrieved: retrieved.length, newMatches: inserted.length, events: eventCount, queued: queuedCount });
-      return { retrieved: retrieved.length, newMatches: inserted.length, events: eventCount, queued: queuedCount, ...(snapshotError ? { snapshotError } : {}) };
+      return {
+        retrieved: retrieved.length, newMatches: inserted.length, events: eventCount, queued: queuedCount,
+        ...(snapshotError ? { snapshotError } : {}),
+        ...(memberResult.warnings.length ? { memberWarnings: memberResult.warnings } : {}),
+        ...(publicWarnings.length ? { publicWarnings } : {})
+      };
     } catch (error) {
       if (error instanceof BaselineRequiredError) throw error;
       const message = error instanceof Error ? error.message : "Unknown polling error";
@@ -216,6 +315,9 @@ export class PollMatchesJob {
       try {
         await this.repository.saveState({ backoffUntil, consecutiveFailures: (state?.consecutiveFailures ?? 0) + 1 });
         await this.repository.recordRun({ outcome: "error", error: message, backoffUntil });
+        const sync = await this.repository.getSyncState();
+        sync.consecutiveFailures++;
+        if (!(await this.repository.saveSyncState(sync))) throw new Error("Synchronization state changed concurrently.");
       } catch {
         // The database itself may be the failure; the original error is what matters.
       }
@@ -225,21 +327,50 @@ export class PollMatchesJob {
     }
   }
 
+  private async createDebutEvent(
+    player: PlayerMatchStats, match: Match, members: EaMemberState, names: Map<string, string>, gaps: CoverageGap[],
+    confirmations: Record<string, string>, performance?: DetectedEvent, afterMatch = false
+  ): Promise<DetectedEvent | undefined> {
+    const name = names.get(player.playerId);
+    if (!name || !match.completed || match.competitionType === "friendly") return undefined;
+    const eventId = `player-debut:${this.env.CLUB_PLATFORM}:${this.env.CLUB_ID}:${player.playerId}`;
+    if (await this.repository.hasEvent(eventId)) return undefined;
+    const evidence = await this.repository.getPlayerDebutEvidence(player.playerId, match.id, player.username, name);
+    const confirmed = confirmations[player.playerId] === match.id;
+    if ((afterMatch && evidence.performanceQueued)
+      || !eligibleDebut({ player, match, name, members, evidence, gaps, confirmed })) return undefined;
+    return makeDebutEvent({ player, match, clubName: this.env.CLUB_NAME, clubId: `${this.env.CLUB_PLATFORM}:${this.env.CLUB_ID}`, name, confirmed, performance });
+  }
+
   /** Queues the single recap for a finished session (the deterministic event id and `recapQueued` prevent repeats). */
   private async queueSessionRecap(
     session: GamingSession | undefined,
     performance: ReturnType<typeof performanceConfigFromEnv>,
     achievements: AchievementConfig,
     generator: AiGenerator,
-    division: number | undefined
+    division: number | undefined,
+    memberState: EaMemberState,
+    names: Map<string, string>,
+    publicWarnings: string[],
+    gaps: CoverageGap[],
+    now: Date
   ): Promise<number> {
     if (!session || session.active || !this.env.POST_SESSION_RECAPS || session.recapQueued || session.matchIds.length < this.env.MIN_MATCHES_FOR_SESSION_RECAP) return 0;
-    const known = await this.repository.getMatches();
+    if (session.coverageIncomplete || intersectsGap(session.startAt, session.endAt ?? session.startAt, gaps)) return 0;
+    const raw = await this.repository.getMatches();
+    const sessionIds = new Set(session.matchIds);
+    const hasUnknown = raw.some(match => sessionIds.has(match.id) && match.playerStats.some(player => !names.has(player.playerId)));
+    const known = publicMatches(raw, names).map(match => hasUnknown && sessionIds.has(match.id) ? { ...match, playerStats: [] } : match);
     const byId = new Map(known.map(m => [m.id, m]));
     const sessionMatches = session.matchIds.map(id => byId.get(id)).filter((m): m is Match => Boolean(m));
+    if (sessionMatches.length !== session.matchIds.length) return 0;
+    const latestMatchAt = Math.max(...sessionMatches.map(match => Date.parse(match.completedAt)));
+    const remaining = this.env.MAX_TWEET_AGE_MINUTES - Math.max(0, now.getTime() - latestMatchAt) / 60_000;
+    if (remaining <= 0) return 0;
     const recap = summarizeSession(sessionMatches, performance);
+    const snapshots = await this.repository.getSnapshots(20);
     const clubChanges = achievements.enabled
-      ? attributeClubChanges(session, (await this.repository.getSnapshots(20)).map(s => ({ at: s.at, baseline: s.baseline, anomalies: s.anomalies, promotions: s.snapshot.promotions, relegations: s.snapshot.relegations })))
+      ? attributeClubChanges(session, snapshots.map(s => ({ at: s.at, baseline: s.baseline, anomalies: s.anomalies, promotions: s.snapshot.promotions, relegations: s.snapshot.relegations })))
       : {};
     const event: DetectedEvent = {
       id: `session-recap:${session.id}`,
@@ -257,22 +388,30 @@ export class PollMatchesJob {
         clubChanges
       }
     };
-    const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division, recentTweets: await this.repository.recentTweets(8), otherTweetsThisMatch: [] });
+    const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division,
+      recentTweets: safeRecentTweets(await this.repository.recentTweets(8), memberState, names), otherTweetsThisMatch: [],
+      historical: this.historicalContext(memberState, names, snapshots) });
     const text = context.facts.verified ? (await generator.generateDetailed(event, context)).text : await generator.generate(event);
-    return (await this.repository.enqueueEvent(event, text, { sessionId: session.id, ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES })) ? 1 : 0;
+    const problem = publicCopyProblem(text, memberState, names);
+    if (problem) {
+      publicWarnings.push(problem);
+      return 0;
+    }
+    return (await this.repository.enqueueEvent(event, text, { sessionId: session.id, ttlMinutes: Math.floor(remaining) })) ? 1 : 0;
   }
 
   /**
    * Records already persisted, plus any record kind that has no value yet, seeded silently from matches that are
    * not pending. Seeding never produces an announcement.
    */
-  private async loadRecordBook(pending: Match[], options: { postFriendlyMatches: boolean }): Promise<RecordBook> {
+  private async loadRecordBook(pending: Match[], options: { postFriendlyMatches: boolean }, gaps: CoverageGap[]): Promise<RecordBook> {
     const book: RecordBook = new Map();
     for (const row of await this.repository.getRecords()) book.set(recordKey(row.scope, row.key, row.playerId), { value: row.value, matchId: row.matchId });
     const pendingIds = new Set(pending.map(m => m.id));
     const known = await this.repository.getMatches();
     const byId = new Map(known.map(m => [m.id, m]));
-    const seeded = seedRecords(known.filter(m => !pendingIds.has(m.id)), options);
+    const newest = known.reduce((at, match) => match.completedAt > at ? match.completedAt : at, "");
+    const seeded = seedRecords(historyAfterGaps(known.filter(m => !pendingIds.has(m.id)), newest, gaps), options);
     for (const [key, entry] of seeded) {
       if (book.has(key)) continue;
       const [scope, playerId, name] = key.split(":") as ["club" | "player", string, string];
@@ -293,36 +432,168 @@ export class PollMatchesJob {
    * Compares the latest EA club statistics with the persisted history and stores the snapshot together with any
    * resulting events in one transaction. The first snapshot is a baseline and announces nothing.
    */
-  private async processClubSnapshot(config: AchievementConfig, generator: AiGenerator, division: number | undefined) {
+  private async processClubSnapshot(config: AchievementConfig, generator: AiGenerator, division: number | undefined, memberState: EaMemberState, names: Map<string, string>, now: Date) {
     let latest = await this.provider.getClub();
-    const currentDivision = division ?? await this.currentDivision();
+    const currentDivision = division ?? (config.enabled ? await this.currentDivision() : undefined);
     if (currentDivision !== undefined) latest = { ...latest, division: currentDivision };
     const history: StoredSnapshot[] = await this.repository.getSnapshots(5);
     const evaluation = evaluateSnapshot({ history, latest, config, clubName: this.env.CLUB_NAME });
+    if (!config.enabled) evaluation.events = [];
+    if (config.enabled && this.env.MILESTONE_WATCH_ENABLED) {
+      const watches = clubMilestoneWatches({
+        history, latest, anomalies: evaluation.anomalies, config, clubId: `${this.env.CLUB_PLATFORM}:${this.env.CLUB_ID}`,
+        clubName: this.env.CLUB_NAME, distance: this.env.MILESTONE_WATCH_DISTANCE
+      });
+      const already = await Promise.all(watches.map(event => this.repository.hasEvent(event.id)));
+      evaluation.events.push(...watches.filter((_, index) => !already[index]));
+    }
     const previous = history[0];
     if (previous && previous.anomalies.length === 0 && evaluation.anomalies.length === 0 && evaluation.events.length === 0 && sameTracked(previous.snapshot, latest)) {
-      return { events: 0, queued: 0 };
+      return { events: 0, queued: 0, latest, anomalies: evaluation.anomalies };
     }
 
-    const known = await this.repository.getMatches();
-    const recentTweets = await this.repository.recentTweets(8);
+    const known = publicMatches(await this.repository.getMatches(), names);
+    const recentTweets = safeRecentTweets(await this.repository.recentTweets(8), memberState, names);
     const siblings: string[] = [];
     const events: Array<DetectedEvent & { text: string }> = [];
     for (const event of evaluation.events) {
-      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: latest.division, recentTweets, otherTweetsThisMatch: siblings });
+      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: latest.division, recentTweets,
+        otherTweetsThisMatch: siblings, historical: this.historicalContext(memberState, names, history) });
       if (!context.facts.verified) continue;
       const text = (await generator.generateDetailed(event, context)).text;
+      const problem = publicCopyProblem(text, memberState, names);
+      if (problem) throw new Error(problem);
       siblings.push(text);
       events.push({ ...event, text });
     }
     const result = await this.repository.processSnapshot({
       snapshot: latest,
+      at: now.toISOString(),
       anomalies: evaluation.anomalies,
       events,
       expectedPreviousId: previous?.id ?? null,
       ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES
     });
-    return { events: result.events, queued: result.queued };
+    if (result.stale) throw new Error("Club snapshot changed concurrently.");
+    return { events: result.events, queued: result.queued, latest, anomalies: evaluation.anomalies };
+  }
+
+  private async processEaMembers(now: Date, achievements: AchievementConfig, generator: AiGenerator, division: number | undefined, active: boolean, force: boolean) {
+    let state = await this.repository.getEaMemberState();
+    const provider = this.provider as Partial<Pick<EaProvider, "getMemberStats" | "getMemberCareerStats">>;
+    if (!provider.getMemberStats || !provider.getMemberCareerStats) return { state, events: 0, queued: 0, warnings: [] as string[], success: false, failed: false, attempted: false, supported: false };
+    const interval = active ? this.env.EA_MEMBER_ACTIVE_POLL_INTERVAL_MINUTES ?? 15 : this.env.EA_MEMBER_INACTIVE_POLL_INTERVAL_MINUTES ?? 60;
+    if (!force && state.lastPollAt && now.getTime() - Date.parse(state.lastPollAt) < interval * 60_000) {
+      return { state, events: 0, queued: 0, warnings: [] as string[], success: false, failed: false, attempted: false, supported: true };
+    }
+    const results = await Promise.allSettled([provider.getMemberStats(), provider.getMemberCareerStats()]);
+    const errors: string[] = [];
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") {
+        const status = result.reason instanceof EaHttpError ? `HTTP ${result.reason.status}` : "request or response validation failed";
+        errors.push(`${index === 0 ? "members/stats" : "members/career/stats"}: ${status}`);
+      }
+    }
+    const memberStats = results[0]?.status === "fulfilled" ? results[0].value : undefined;
+    const careerStats = results[1]?.status === "fulfilled" ? results[1].value : undefined;
+    const evaluated = evaluateMembers({
+      state, memberStats, careerStats, overrides: characterOverrides(this.env.CHARACTER_NAME_OVERRIDES),
+      clubId: `${this.env.CLUB_PLATFORM}:${this.env.CLUB_ID}`, clubName: this.env.CLUB_NAME,
+      intervals: { goals: this.env.EA_GOAL_MILESTONE_INTERVAL, assists: this.env.EA_ASSIST_MILESTONE_INTERVAL, appearances: this.env.EA_APPEARANCE_MILESTONE_INTERVAL },
+      watchDistance: this.env.MILESTONE_WATCH_DISTANCE, watchEnabled: this.env.MILESTONE_WATCH_ENABLED,
+      announcementsEnabled: achievements.enabled
+    });
+    const nextState = { ...state, identities: evaluated.identities };
+    const names = publicPlayerNames(nextState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
+    const known = publicMatches(await this.repository.getMatches(), names);
+    const recentTweets = safeRecentTweets(await this.repository.recentTweets(8), nextState, names);
+    const snapshots = await this.repository.getSnapshots(20);
+    const events: EventWithText[] = [];
+    for (const event of evaluated.events) {
+      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division, recentTweets,
+        historical: this.historicalContext(nextState, names, snapshots) });
+      if (!context.facts.verified) throw new Error("EA milestone failed factual verification.");
+      const text = (await generator.generateDetailed(event, context)).text;
+      const problem = publicCopyProblem(text, nextState, names);
+      if (problem) throw new Error(problem);
+      events.push({ ...event, text });
+    }
+    const saved = await this.repository.processEaMemberPoll({
+      at: now.toISOString(), expectedRevision: state.revision, memberStats, careerStats,
+      errors: [...errors, ...evaluated.warnings], identities: evaluated.identities, events, ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES
+    });
+    state = await this.repository.getEaMemberState();
+    return { state, events: saved.events, queued: saved.queued, warnings: [...errors, ...evaluated.warnings, ...(saved.stale ? ["EA member snapshot changed concurrently; this poll was not stored."] : [])],
+      success: errors.length === 0 && !saved.stale, failed: errors.length > 0 || saved.stale, attempted: true, supported: true };
+  }
+
+  private async reconcile(input: {
+    previous: SyncState; now: Date; activationAt: string; retrieved: Match[]; previouslyArchived: Match[];
+    club?: ClubSnapshot; clubAnomalies: string[]; members: EaMemberState;
+    memberSuccess: boolean; memberAttempted: boolean; memberFailed: boolean; memberWarnings: string[]; memberSupported: boolean; failed: boolean;
+    previousSnapshot?: StoredSnapshot; recovered: boolean;
+  }): Promise<SyncState> {
+    let sync = structuredClone(input.previous);
+    const now = input.now.toISOString();
+    const gap = possibleGap({ state: sync, activationAt: input.activationAt, now, retrieved: input.retrieved, previouslyArchived: input.previouslyArchived });
+    if (gap) sync.gaps.push(gap);
+    sync.lastMatchAt = now;
+    if (!sync.clubAnchor && input.previousSnapshot && input.previousSnapshot.anomalies.length === 0
+      && comparableClubDeltas(input.previousSnapshot.snapshot, input.previousSnapshot.snapshot, []).consistent
+      && Date.parse(input.previousSnapshot.at) >= Date.parse(input.activationAt) && Date.parse(input.previousSnapshot.at) <= input.now.getTime()) {
+      sync.clubAnchor = { at: input.previousSnapshot.at, snapshot: input.previousSnapshot.snapshot };
+    }
+    if (input.club) {
+      sync.lastClubAt = now;
+      sync.latestClub = input.club;
+      const usable = comparableClubDeltas(input.club, input.club, []).consistent;
+      sync.clubWarnings = [...input.clubAnomalies, ...(!usable ? ["Club counters are incomplete or have inconsistent competition scopes."] : [])];
+      if (sync.clubWarnings.length === 0) {
+        sync.clubGames = input.club.gamesPlayed;
+        const matches = sync.clubAnchor ? await this.repository.getMatchesBetween(sync.clubAnchor.at, now) : [];
+        if (sync.clubAnchor) {
+          const comparison = comparableClubDeltas(sync.clubAnchor.snapshot, input.club, matches);
+          if (!comparison.reset && (comparison.deficit ?? 0) > 0
+            && !intersectsGap(sync.clubAnchor.at, now, sync.gaps)) {
+            sync.gaps.push({ id: `gap:counter:${sync.clubAnchor.at}`, startAt: sync.clubAnchor.at, endAt: now, status: "pending", evidence: "counter" });
+          }
+        }
+        sync = reconcileClub({ state: sync, now, latest: input.club, matches });
+      }
+    }
+    if (input.memberAttempted) {
+      sync.memberUnavailable = input.memberFailed;
+      sync.warnings = input.memberWarnings;
+    }
+    if (input.memberSuccess) {
+      sync.lastMemberAt = now;
+      if (sync.memberAnchor && input.memberWarnings.length === 0) {
+        const matches = await this.repository.getMatchesBetween(sync.memberAnchor.at, now);
+        const discrepancies = comparablePlayerDeltas(sync.memberAnchor.identities, input.members.identities, matches);
+        sync.discrepancies = [...sync.discrepancies.filter(item => item.scope !== "player"), ...discrepancies];
+        if (discrepancies.length === 0) sync.memberAnchor = { at: now, identities: input.members.identities };
+      } else if (!sync.memberAnchor && input.memberWarnings.length === 0) {
+        sync.memberAnchor = { at: now, identities: input.members.identities };
+      }
+    }
+    const failed = input.failed || Boolean(sync.memberUnavailable);
+    const due = !sync.lastFullAt || input.now.getTime() - Date.parse(sync.lastFullAt) >= this.env.RECONCILIATION_INTERVAL_HOURS * 3_600_000;
+    if (input.club && !sync.clubWarnings?.length && sync.clubAnchor && !failed && (!input.memberSupported || (sync.lastMemberAt && sync.memberAnchor))
+      && (this.startupReconciliation || input.recovered || sync.consecutiveFailures > 0 || due)) {
+      sync.lastFullAt = now;
+      this.startupReconciliation = false;
+    }
+    sync.consecutiveFailures = failed ? sync.consecutiveFailures + 1 : 0;
+    if (!(await this.repository.saveSyncState(sync))) throw new Error("Synchronization state changed concurrently.");
+    return { ...sync, revision: sync.revision + 1 };
+  }
+
+  private historicalContext(members: EaMemberState, names: Map<string, string>, snapshots: StoredSnapshot[]): ContextInput["historical"] {
+    return {
+      members, names, snapshots,
+      intervals: { appearances: this.env.EA_APPEARANCE_MILESTONE_INTERVAL, goals: this.env.EA_GOAL_MILESTONE_INTERVAL, assists: this.env.EA_ASSIST_MILESTONE_INTERVAL },
+      watchDistance: this.env.MILESTONE_WATCH_DISTANCE
+    };
   }
 
   private async currentDivision(): Promise<number | undefined> {

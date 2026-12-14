@@ -275,7 +275,8 @@ describe("polling integration", () => {
       player({ goals: 3, rating: 7 }, "p3", "Cy"), player({ goals: 3, rating: 6.5 }, "p4", "Di")
     ];
     const fresh = match("new1", iso(-3), { clubScore: 12, opponentScore: 1 }, players);
-    await new PollMatchesJob(new MockProvider([match("old", iso(-500)), fresh]), repo, env).run();
+    const namedEnv = { ...env, CHARACTER_NAME_OVERRIDES: JSON.stringify({ p1: "Ace", p2: "Bo", p3: "Cy", p4: "Di" }) };
+    await new PollMatchesJob(new MockProvider([match("old", iso(-500)), fresh]), repo, namedEnv).run();
     const rows = (await ctx.db.query<{ id: string; status: string; suppressed_reason: string | null }>("select id, status, suppressed_reason from detected_events where match_id = 'new1' order by id")).rows;
     const suppressed = rows.filter(r => r.status === "suppressed");
     expect(suppressed.map(r => r.id)).toEqual(["player-performance:new1:p3", "player-performance:new1:p4"]);
@@ -302,8 +303,7 @@ describe("polling integration", () => {
     const batch = ["a", "b", "c", "d", "e"].map((id, i) => match(id, iso(-60 + i * 10)));
     await new PollMatchesJob(new MockProvider([match("old", iso(-900), { clubScore: 0, opponentScore: 1, result: "loss" }), ...batch]), repo, env).run();
     const streaks = (await ctx.db.query<{ id: string; match_id: string }>("select id, match_id from detected_events where event_type = 'WINNING_STREAK' order by match_id")).rows;
-    // The five-win run at "e" is folded into a tracked-record announcement, so only the three-win run stands alone.
-    expect(streaks.map(s => s.id)).toEqual(["club-winning-streak:3:c"]);
+    expect(streaks.map(s => s.id)).toEqual(["club-winning-streak:3:c", "club-winning-streak:5:e"]);
   });
 });
 

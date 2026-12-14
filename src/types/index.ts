@@ -7,6 +7,8 @@ export interface ClubSnapshot {
   division?: number;
   season?: number;
   gamesPlayed?: number;
+  leagueMatches?: number;
+  playoffMatches?: number;
   wins?: number;
   draws?: number;
   losses?: number;
@@ -19,6 +21,31 @@ export interface ClubSnapshot {
   skillRating?: number;
   promotions?: number;
   relegations?: number;
+}
+
+/** EA member totals have an unverified historical scope and are not local match totals. */
+export interface EaMemberStats {
+  gamertag: string;
+  characterName?: string;
+  appearances?: number;
+  goals?: number;
+  assists?: number;
+  averageRating?: number;
+  playerOfTheMatch?: number;
+  cleanSheetsDefender?: number;
+  cleanSheetsGoalkeeper?: number;
+  winRate?: number;
+  shotSuccessRate?: number;
+  passesMade?: number;
+  passSuccessRate?: number;
+  tacklesMade?: number;
+  tackleSuccessRate?: number;
+  redCards?: number;
+  proPosition?: number;
+  favoritePosition?: string;
+  proOverall?: number;
+  /** Original EA member fields, retained for inspection without assigning unverified semantics. */
+  raw?: Record<string, unknown>;
 }
 
 export interface PlayerMatchStats {
@@ -83,4 +110,5 @@ export interface GamingSession {
   goalsAgainst: number;
   cleanSheets: number;
   recapQueued: boolean;
+  coverageIncomplete?: boolean;
 }

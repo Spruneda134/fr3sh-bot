@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
+import type { ClubSnapshot, GamingSession, Match } from "../types/index.js";
 import type {
   BaselineResult,
   BotRepository,
   CareerStatsRow,
+  EaMemberPollInput,
+  EaMemberState,
   ClaimOptions,
   ClaimResult,
   CompleteMatchInput,
@@ -16,10 +18,12 @@ import type {
   RecordUpdate,
   RunRecord,
   StatePatch,
-  StoredSnapshot
+  StoredSnapshot,
+  SyncState
 } from "./repository.js";
 import { BaselineRequiredError } from "./repository.js";
 import { recordKey } from "../events/records.js";
+import { intersectsGap } from "../services/reconciliation.js";
 
 export type { QueueItem } from "./repository.js";
 
@@ -40,6 +44,9 @@ export class MemoryRepository implements BotRepository {
   readonly locks = new Map<string, { holder: string; expiresAt: number }>();
   readonly snapshots: Array<{ id: string; snapshot: ClubSnapshot; at: string; baseline: boolean; anomalies: string[] }> = [];
   readonly records = new Map<string, { value: number; matchId?: string }>();
+  private eaPolls: Array<{ at: string; input: EaMemberPollInput }> = [];
+  private eaIdentities: EaMemberState["identities"] = [];
+  private syncState: SyncState = { revision: 0, consecutiveFailures: 0, discrepancies: [], gaps: [] };
   private state: PersistedState | null = null;
 
   constructor(private readonly clock: () => Date = () => new Date()) {}
@@ -145,7 +152,9 @@ export class MemoryRepository implements BotRepository {
 
   async saveSession(session: GamingSession) {
     const existing = this.sessions.get(session.id);
-    const saved = { ...structuredClone(session), recapQueued: session.recapQueued || Boolean(existing?.recapQueued) };
+    const saved = { ...structuredClone(session), recapQueued: session.recapQueued || Boolean(existing?.recapQueued),
+      coverageIncomplete: Boolean(session.coverageIncomplete)
+        || intersectsGap(session.startAt, session.endAt ?? this.now().toISOString(), this.syncState.gaps) };
     this.sessions.set(session.id, saved);
     if (this.state) this.state = { ...this.state, session: saved };
   }
@@ -177,11 +186,11 @@ export class MemoryRepository implements BotRepository {
     return true;
   }
 
-  async enqueueEvent(event: DetectedEvent, text: string, options: { sessionId?: string; ttlMinutes?: number } = {}) {
+  async enqueueEvent(event: EventWithText, text: string, options: { sessionId?: string; ttlMinutes?: number } = {}) {
     let queued = false;
     if (!this.events.has(event.id)) {
       this.events.set(event.id, event);
-      queued = this.pushQueueItem(event.id, text, event.priority, options.ttlMinutes);
+      queued = this.pushQueueItem(event.id, text, event.priority, options.ttlMinutes, event.dependsOnEventId);
     }
     const session = options.sessionId ? this.sessions.get(options.sessionId) : undefined;
     if (session) {
@@ -189,6 +198,10 @@ export class MemoryRepository implements BotRepository {
       if (this.state?.session?.id === session.id) this.state = { ...this.state, session: { ...session } };
     }
     return queued;
+  }
+
+  async hasEvent(eventId: string) {
+    return this.events.has(eventId);
   }
 
   async recentTweets(limit = 8) {
@@ -357,6 +370,92 @@ export class MemoryRepository implements BotRepository {
       }
     }
     return [...rows.values()];
+  }
+
+  async getEaMemberState(): Promise<EaMemberState> {
+    const candidates = new Map<string, string>();
+    const matches = [...this.stored.values()].map(entry => entry.match).sort((a, b) => a.completedAt.localeCompare(b.completedAt));
+    for (const match of matches) for (const player of match.playerStats) candidates.set(player.playerId, player.username);
+    return {
+      revision: this.eaPolls.length ? String(this.eaPolls.length) : null,
+      lastPollAt: this.eaPolls[this.eaPolls.length - 1]?.at,
+      candidates: [...candidates].map(([playerId, gamertag]) => ({ playerId, gamertag })),
+      identities: structuredClone(this.eaIdentities)
+    };
+  }
+
+  async processEaMemberPoll(input: EaMemberPollInput) {
+    const current = this.eaPolls.length ? String(this.eaPolls.length) : null;
+    if (input.expectedRevision !== current) return { saved: false, stale: true, events: 0, queued: 0 };
+    let events = 0;
+    let queued = 0;
+    for (const event of input.events) {
+      const stored = this.storeEvent(event, input.ttlMinutes);
+      if (stored.stored) events++;
+      if (stored.queued) queued++;
+    }
+    this.eaIdentities = structuredClone(input.identities);
+    this.eaPolls.push({ at: input.at, input: structuredClone(input) });
+    return { saved: true, stale: false, events, queued };
+  }
+
+  async getPlayerDebutEvidence(playerId: string, matchId: string, gamertag: string, characterName: string) {
+    const polls = this.eaPolls.filter(({ input }) => {
+      if (!input.memberStats || !input.careerStats || input.errors.length) return false;
+      const members = input.memberStats.map(member => member.gamertag);
+      const career = input.careerStats.map(member => member.gamertag);
+      return members.length === career.length && new Set(members).size === members.length
+        && members.every(name => name && career.filter(other => other === name).length === 1);
+    });
+    const first = polls.findIndex(poll => poll.input.memberStats!.some(member => member.gamertag === gamertag));
+    const latest = polls.at(-1);
+    const target = this.stored.get(matchId)?.match;
+    const verified = Boolean(target?.completed && target.competitionType !== "friendly"
+      && target.playerStats.some(player => player.playerId === playerId));
+    const previouslyPlayed = verified && [...this.stored.values()].some(({ match }) =>
+      match.id !== matchId && Date.parse(match.completedAt) <= Date.parse(target!.completedAt)
+      && match.playerStats.some(player => player.playerId === playerId));
+    const appearances = polls.flatMap(({ input }) => {
+      const member = input.memberStats!.find(item => item.gamertag === gamertag);
+      const career = input.careerStats!.find(item => item.gamertag === gamertag);
+      return member?.appearances !== undefined && member.appearances === career?.appearances ? [member.appearances] : [];
+    });
+    return {
+      baselineAt: polls[0]?.at, firstSeenAt: first < 0 ? undefined : polls[first]?.at, latestAt: latest?.at,
+      newMember: first > 0,
+      highestAppearances: appearances.length ? Math.max(...appearances) : undefined,
+      nameCollision: polls.some(({ input }) => input.memberStats!.some(member => member.gamertag !== gamertag
+        && member.characterName?.toLowerCase() === characterName.toLowerCase())),
+      present: Boolean(latest?.input.memberStats?.some(member => member.gamertag === gamertag)),
+      returned: first >= 0 && polls.slice(first + 1).some(poll => !poll.input.memberStats!.some(member => member.gamertag === gamertag)),
+      matchVerified: verified,
+      performanceQueued: this.queue.some(item => item.eventId === `player-performance:${matchId}:${playerId}`),
+      previouslyPlayed
+    };
+  }
+
+  async getSyncState(): Promise<SyncState> {
+    return structuredClone(this.syncState);
+  }
+
+  async saveSyncState(state: SyncState): Promise<boolean> {
+    if (state.revision !== this.syncState.revision) return false;
+    this.syncState = structuredClone({ ...state, revision: state.revision + 1 });
+    for (const [id, session] of this.sessions) {
+      const updated = { ...session, coverageIncomplete: intersectsGap(session.startAt, session.endAt ?? this.now().toISOString(), state.gaps) };
+      this.sessions.set(id, updated);
+      if (this.state?.session?.id === id) this.state.session = updated;
+    }
+    return true;
+  }
+
+  async getMatchesBetween(start: string, end: string): Promise<Match[]> {
+    const from = Date.parse(start);
+    const through = Date.parse(end);
+    return [...this.stored.values()].map(item => item.match)
+      .filter(match => Date.parse(match.completedAt) > from && Date.parse(match.completedAt) <= through)
+      .sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt) || a.id.localeCompare(b.id))
+      .map(match => structuredClone(match));
   }
 
   async getStatus() {

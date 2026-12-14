@@ -5,18 +5,22 @@ import {
   type BaselineResult,
   type BotRepository,
   type CareerStatsRow,
+  type EaMemberPollInput,
+  type EaMemberState,
   type ClaimOptions,
   type ClaimResult,
   type CompleteMatchInput,
   type FailTweetInput,
   type PersistedState,
+  type PlayerDebutEvidence,
   type ProcessSnapshotInput,
   type QueueItem,
   type RecordRow,
   type RecordUpdate,
   type RunRecord,
   type StatePatch,
-  type StoredSnapshot
+  type StoredSnapshot,
+  type SyncState
 } from "./repository.js";
 
 export interface RpcClient {
@@ -122,6 +126,10 @@ export class SupabaseRepository implements BotRepository {
     return Boolean(data.queued);
   }
 
+  async hasEvent(eventId: string) {
+    return Boolean((await this.call<{ exists: boolean }>("bot_has_event", { event_id: eventId })).exists);
+  }
+
   async recentTweets(limit = 8) {
     return this.call<string[]>("bot_recent_tweets", { limit });
   }
@@ -219,6 +227,39 @@ export class SupabaseRepository implements BotRepository {
 
   async getCareerStats() {
     return this.call<CareerStatsRow[]>("bot_get_career_stats");
+  }
+
+  async getEaMemberState() {
+    return this.call<EaMemberState>("bot_get_ea_member_state");
+  }
+
+  async processEaMemberPoll(input: EaMemberPollInput) {
+    return this.call<{ saved: boolean; stale: boolean; events: number; queued: number }>("bot_process_ea_member_poll", {
+      expected_revision: input.expectedRevision,
+      at: input.at,
+      member_stats: input.memberStats ?? null,
+      career_stats: input.careerStats ?? null,
+      errors: input.errors,
+      identities: input.identities,
+      events: input.events,
+      ttl_minutes: input.ttlMinutes
+    });
+  }
+
+  async getPlayerDebutEvidence(playerId: string, matchId: string, gamertag: string, characterName: string) {
+    return this.call<PlayerDebutEvidence>("bot_get_player_debut_evidence", { player_id: playerId, match_id: matchId, gamertag, character_name: characterName });
+  }
+
+  async getSyncState() {
+    return this.call<SyncState>("bot_get_sync_state");
+  }
+
+  async saveSyncState(state: SyncState) {
+    return (await this.call<{ saved: boolean }>("bot_save_sync_state", { state })).saved;
+  }
+
+  async getMatchesBetween(start: string, end: string) {
+    return (await this.call<Json[]>("bot_get_matches_between", { start, end })).map(deserializeMatch);
   }
 
   async getStatus() {

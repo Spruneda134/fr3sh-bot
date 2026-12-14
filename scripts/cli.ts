@@ -12,6 +12,8 @@ import { collectInspectReport, renderInspectReport } from "../src/diagnostics/in
 import { buildTweetPreview, renderTweetPreview } from "../src/diagnostics/preview-tweets.js";
 import { AiGenerator } from "../src/generation/ai.generator.js";
 import type { DetectedEvent } from "../src/types/index.js";
+import { calculateSeasonTotals, parseSeasonCalendar } from "../src/services/season-calendar.js";
+import { comparableClubDeltas, comparablePlayerDeltas, synchronizationHealth } from "../src/services/reconciliation.js";
 
 const command = process.argv[2] ?? "once";
 
@@ -39,7 +41,33 @@ async function main() {
   }
   if (command === "status") {
     const repository = createProductionRepository(env);
-    console.log(JSON.stringify({ state: await repository.getState(), ...(await repository.getStatus()) }, null, 2));
+    const seasons = parseSeasonCalendar(env.SEASON_CALENDAR);
+    const matches = seasons.length > 0 ? await repository.getMatches(1001) : [];
+    const now = new Date();
+    const state = await repository.getSyncState();
+    const status = await repository.getStatus();
+    const counts = status.matches && typeof status.matches === "object" ? Object.values(status.matches) : [];
+    const archived = counts.reduce<number>((sum, count) => sum + (typeof count === "number" ? count : 0), 0);
+    const fullAge = state.lastFullAt ? now.getTime() - Date.parse(state.lastFullAt) : Infinity;
+    let reconciled = Boolean(state.lastFullAt && state.lastClubAt && state.lastMatchAt === state.lastClubAt
+      && state.lastMemberAt && state.memberAnchor && state.clubAnchor?.settled && state.latestClub
+      && fullAge >= 0 && fullAge <= env.RECONCILIATION_INTERVAL_HOURS * 3_600_000
+      && !state.consecutiveFailures && !state.discrepancies.length && !state.warnings?.length && !state.clubWarnings?.length && !state.candidate);
+    if (reconciled && state.clubAnchor && state.latestClub && state.lastClubAt && state.memberAnchor && state.lastMemberAt) {
+      const clubMatches = await repository.getMatchesBetween(state.clubAnchor.at, state.lastClubAt);
+      const playerMatches = await repository.getMatchesBetween(state.memberAnchor.at, state.lastMemberAt);
+      const members = await repository.getEaMemberState();
+      const clubComparison = comparableClubDeltas(state.clubAnchor.snapshot, state.latestClub, clubMatches);
+      reconciled = clubComparison.consistent && clubComparison.discrepancies.length === 0
+        && comparablePlayerDeltas(state.memberAnchor.identities, members.identities, playerMatches).length === 0
+        && (await repository.getSyncState()).revision === state.revision;
+    }
+    console.log(JSON.stringify({
+      state: await repository.getState(),
+      ...status,
+      synchronization: synchronizationHealth(state, now, archived),
+      ...(seasons.length > 0 ? { seasons: seasons.map(season => calculateSeasonTotals(season, matches, { now, queryLimit: 1000, reconciled, gaps: state.gaps })) } : {})
+    }, null, 2));
     return;
   }
   // Every remaining command runs on isolated in-memory storage and never touches Supabase.
@@ -57,7 +85,10 @@ async function main() {
     if (useAi && provider instanceof EaProvider) {
       currentDivision = await provider.getCurrentDivision(env.CLUB_NAME).catch(() => undefined);
     }
-    const aiGenerator = useAi ? new AiGenerator(env.OPENAI_API_KEY, env.OPENAI_MODEL, true) : undefined;
+    const aiGenerator = useAi ? new AiGenerator(env.OPENAI_API_KEY, env.OPENAI_MODEL, true, undefined, 3, {
+      reasoningEffort: env.OPENAI_REASONING_EFFORT,
+      maxCompletionTokens: env.OPENAI_MAX_COMPLETION_TOKENS
+    }) : undefined;
     console.log(renderTweetPreview(await buildTweetPreview(matches, { clubName: env.CLUB_NAME, aiGenerator, currentDivision })));
     return;
   }

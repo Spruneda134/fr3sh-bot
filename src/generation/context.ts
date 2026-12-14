@@ -1,5 +1,6 @@
 import type { DetectedEvent, Match } from "../types/index.js";
 import { buildFactSheet, type FactSheet } from "./facts.js";
+import type { EaMemberState, StoredSnapshot } from "../database/repository.js";
 
 export interface RecentMatchSummary {
   opponent: string;
@@ -46,9 +47,16 @@ export interface ContextInput {
   currentDivision?: number;
   recentTweets?: string[];
   otherTweetsThisMatch?: string[];
+  historical?: {
+    members: EaMemberState;
+    names: Map<string, string>;
+    snapshots: StoredSnapshot[];
+    intervals: { appearances: number; goals: number; assists: number };
+    watchDistance: number;
+  };
 }
 
-const PROFESSIONAL_TYPES = new Set(["WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK", "SESSION_RECAP", "PERFECT_RATING", "EXTRAORDINARY_GOALSCORING", "EXTRAORDINARY_GOALKEEPING", "FIVE_GOAL_PERFORMANCE", "CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE"]);
+const PROFESSIONAL_TYPES = new Set(["WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK", "SESSION_RECAP", "PERFECT_RATING", "EXTRAORDINARY_GOALSCORING", "EXTRAORDINARY_GOALKEEPING", "FIVE_GOAL_PERFORMANCE", "CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE", "MILESTONE_WATCH"]);
 const PLAYER_TYPES = new Set(["HAT_TRICK", "EXCEPTIONAL_PLAYMAKING", "EXCEPTIONAL_ATTACK", "EXCEPTIONAL_RATING", "EXCEPTIONAL_PASSING", "GOALKEEPING", ...PROFESSIONAL_TYPES]);
 
 function hash(text: string): number {
@@ -79,6 +87,7 @@ export function chooseStyle(event: DetectedEvent, match?: Match): GenerationStyl
   const format = event.data.playerId !== undefined && h % 3 !== 0 ? statFormat : formats[h % formats.length]!;
   const bucket = (h >>> 3) % 100;
 
+  if (match?.competitionType === "playoff") return { tone: "professional and spirited, without inventing stakes or placement", humor: "none", format: "playoff match announcement" };
   if (event.type === "SESSION_RECAP") return { tone: "professional statistical summary", humor: "none", format: "compact recap" };
   if (PROFESSIONAL_TYPES.has(event.type)) return { tone: "professional, celebrating a major achievement", humor: "none", format: "announcement" };
   if (PLAYER_TYPES.has(event.type)) return { tone: "celebratory and supportive of the player", humor: bucket < 35 ? "light" : "none", format };
@@ -158,5 +167,49 @@ export function buildGenerationContext(input: ContextInput): GenerationContext {
     otherTweetsThisMatch: input.otherTweetsThisMatch ?? [],
     style: chooseStyle(event, current)
   };
+  if (context.facts.verified && input.historical) {
+    const { members, names, snapshots, intervals, watchDistance } = input.historical;
+    const background: NonNullable<FactSheet["historicalContext"]> = {};
+    const playerId = typeof event.data.playerId === "string" ? event.data.playerId : undefined;
+    if (playerId && names.get(playerId) === event.data.username) {
+      const identity = members.identities.find(item => item.playerId === playerId && item.active);
+      if (identity) {
+        const { appearances, goals, assists } = identity.trusted;
+        if (appearances !== undefined || goals !== undefined || assists !== undefined) {
+          background.eaPlayer = { appearances, goals, assists, scope: "unverified" };
+        }
+        for (const metric of ["appearances", "goals", "assists"] as const) {
+          const value = identity.trusted[metric];
+          if (value === undefined) continue;
+          const threshold = (Math.floor(value / intervals[metric]) + 1) * intervals[metric];
+          if (threshold - value <= watchDistance) {
+            background.upcoming = { metric, current: value, threshold };
+            break;
+          }
+        }
+      }
+      const form = playerForm(recent).find(item => item.username === names.get(playerId));
+      if (form) background.playerForm = { matches: form.matches, goals: form.goals, assists: form.assists, averageRating: form.averageRating };
+    } else if (event.type.startsWith("MATCH_") || event.type.startsWith("CLUB_")) {
+      const eligible = snapshots.filter(snapshot => !current || snapshot.at <= current.completedAt);
+      const latest = eligible[0];
+      if (latest) {
+        const pick = (field: "gamesPlayed" | "wins" | "goalsFor") => latest.anomalies.includes(field) ? undefined : latest.snapshot[field];
+        const club = { gamesPlayed: pick("gamesPlayed"), wins: pick("wins"), goalsFor: pick("goalsFor") };
+        if (Object.values(club).some(value => value !== undefined)) background.club = club;
+        const previous = eligible[1];
+        if (previous) {
+          const changes: NonNullable<FactSheet["historicalContext"]>["recentClubChanges"] = {};
+          for (const field of ["promotions", "relegations"] as const) {
+            const value = latest.snapshot[field];
+            const old = previous.snapshot[field];
+            if (!latest.anomalies.includes(field) && !previous.anomalies.includes(field) && value !== undefined && old !== undefined && value > old) changes[field] = value - old;
+          }
+          if (Object.keys(changes).length) background.recentClubChanges = changes;
+        }
+      }
+    }
+    if (Object.keys(background).length) context.facts.historicalContext = background;
+  }
   return JSON.parse(JSON.stringify(context)) as GenerationContext;
 }

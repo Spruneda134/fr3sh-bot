@@ -35,7 +35,7 @@ npm run build
 
 ## Supabase
 
-Create a Supabase project and apply `supabase/migrations/20261212000000_initial_schema.sql` with the SQL editor or Supabase CLI. Set `SUPABASE_URL` and `SUPABASE_SECRET_KEY` using a backend-only `sb_secret_` key. The project requires `@supabase/supabase-js` 2.120.0 or newer for new-format secret API keys. Keep the key only on the worker and never expose it to browser or public services.
+Create a Supabase project and apply the migrations below in order with the SQL editor or Supabase CLI. Set `SUPABASE_URL` and `SUPABASE_SECRET_KEY` using a backend-only `sb_secret_` key. The project requires `@supabase/supabase-js` 2.120.0 or newer for new-format secret API keys. Keep the key only on the worker and never expose it to browser or public services.
 
 The in-memory repository (`MemoryRepository`) is used only by tests, simulations, and the isolated commands (`bot:once`, `bot:dry-run`, `bot:seed`, `bot:simulate`, `bot:preview-tweets`, `bot:inspect-club`, `bot:check-api`). The worker (`npm start`), `bot:status` and `bot:init-baseline` always use `SupabaseRepository`; if `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `CLUB_ID` or `CLUB_PLATFORM` are missing, or the database is unreachable, they fail instead of falling back to memory.
 
@@ -48,6 +48,9 @@ Run these migrations **manually**, in order, in the Supabase SQL editor (nothing
 3. `20261212020000_persistent_repository.sql` - adds nullable player stats (missing stats are never stored as 0), match processing status, tweet-queue leases and publish-intent columns, `player_career_stats`, `worker_locks`, RLS, and the `bot_*` functions.
 4. `20261212030000_club_achievements.sql` - adds `club_snapshots.anomalies`, goalkeeper clean-sheet columns on `player_career_stats` (backfilled from stored matches), the atomic `bot_process_snapshot` / `bot_get_snapshots` / `bot_get_record_rows` functions, and replaces `bot_complete_match`, `bot__ingest` and `bot_get_career_stats` so records are written in the same transaction as the match. It is additive and does not change existing rows other than the clean-sheet backfill. **Run it before starting a worker that includes achievement detection.**
 5. `20261212040000_announcement_policy.sql` - adds `detected_events.suppressed_reason` and `tweet_queue.depends_on_event_id`, widens priority to 1-5, adds the `expired` queue status (old "expired before publication" skipped rows become `expired`), and replaces `bot_process_snapshot`, `bot_complete_match`, `bot_enqueue_event`, `bot_claim_tweet` and `bot_status`. Run it after migration 4.
+6. `20261214000000_ea_members_v11.sql` - adds EA member snapshots, identity bindings, polling RPCs and queue-copy versioning. **Stop the old worker and wait for any in-flight publishing to finish before applying.** It places pre-V1.1 pending, retrying and processing posts in `requires_review`. Review their text and publishing status manually before resolving them; never blindly requeue them. Apply before starting V1.1. Do not reset the existing baseline.
+7. `20261214010000_sync_reconciliation.sql` - adds persistent reconciliation checkpoints, coverage gaps and session coverage flags. Apply after migration 6 and before starting the updated worker. Stop the old worker and wait for in-flight publishing before applying; do not reset the baseline.
+8. `20261214020000_player_debut_evidence.sql` - adds the read-only player appearance evidence RPC. Apply after migration 7 before starting the updated worker.
 
 ### Announcement policy
 
@@ -56,12 +59,12 @@ Thresholds live in `src/config/performance.ts` and can be overridden with `PERFO
 Support conditions for an exceptional (9.5+) rating (my choice; edit the config to change): goals+assists of 2+, 5+ saves, 5+ tackles, player of the match, or exceptional passing.
 
 - **Priorities:** 1 promotions and major club milestones; 2 match results; 3 individual performances, relegations, records; 4 player milestones and streaks; 5 session recaps.
-- **Volume:** every competitive match gets a result tweet. Ordinary individual performances are capped at the two strongest players per match (deterministic ranking). Extraordinary goalscoring/goalkeeping, major milestones and club-wide records are exempt. Suppressed events are still stored (with `suppressed_reason`) and their stats and records still update; they are never queued or sent to OpenAI.
+- **Volume:** every competitive match gets a result tweet. Ordinary individual performances are capped at the two strongest players per match (deterministic ranking). Player debuts, extraordinary goalscoring/goalkeeping, major milestones and club-wide records are exempt. Suppressed events are still stored (with `suppressed_reason`) and their stats and records still update; they are never queued or sent to OpenAI.
 - **Ordering:** match-linked announcements carry `depends_on_event_id` pointing at the result event and wait while that result is pending, retrying or processing. If the result fails, expires, is skipped or needs review, dependents are released, so nothing is blocked permanently. This is derived from stored rows and survives restarts.
-- **Records:** *personal best* (a player's own best; never called a record), *club-wide individual record* (goals, assists, contributions, saves) and *club team record* are separate. All are "tracked records" seeded silently from the baseline, since full history is unavailable.
+- **Records:** internal personal and club records continue to be stored, but incomplete historical coverage means record claims are not publicly announced.
 - **Milestones:** club goal milestones now include 2,000. Lower thresholds are never announced retroactively.
 - **Streaks:** computed per match using only competitive matches up to and including that match, so batches never use later results. A streak needs a known earlier break to be confirmed. Overlapping win and unbeaten streaks are merged into one event.
-- **Sessions:** friendlies are excluded unless `POST_FRIENDLY_MATCHES=true`. Recaps include record, goals, top scorer/assister, best average rating (minimum appearances), exceptional performances, and promotions/relegations only when snapshot-attributable (10-minute grace). Ties and missing stats are stated, not guessed.
+- **Sessions:** friendlies are excluded unless `POST_FRIENDLY_MATCHES=true`. Recaps include the session results, goals, player leaders when all player names resolve, and promotions/relegations only when snapshot-attributable (10-minute grace). Ties and missing stats are stated, not guessed.
 - **Publishing failures:** a 401 triggers one forced token refresh and a single resend; a second 401 or any 403 is permanent: the item is marked `failed` (`auth_required`) and publishing pauses 30 minutes (in memory only) until you run `npm run bot:auth`. Rate limits are honoured; ambiguous outcomes go to `requires_review` and are never retried blindly. `bot:status` reports expired, suppressed, failed and skipped counts.
 - `MAX_TWEETS_PER_DAY=25` and `MIN_SECONDS_BETWEEN_TWEETS=60` are unchanged.
 - **Ranking and extra exemptions:** extraordinary playmaking (`assists.extraordinaryPlaymaking`, 6+) and extraordinary attacking contribution (`attack.extraordinaryContributions`, 8+ known goals+assists) are exempt from the two-player cap. Ordinary performances rank by strength = max(known goals+assists, saves/2), then rating, then number of achievements, then lead achievement type, then username and player id, so playmaking is not ranked below goalscoring.
@@ -84,7 +87,27 @@ npm run bot:init-baseline              # dry run: shows what would be stored
 npm run bot:init-baseline -- --confirm # writes the baseline to Supabase
 ```
 
-The baseline verifies the club identity, stores the available recent matches as `baseline` plus a club-stats snapshot, and sets the activation time. It creates no events, tweets, milestones, records, promotions or relegations. Only matches completed after activation are announced. Locally tracked career totals (`bot_tracked`) start at the first ingested match and are kept separate from EA-reported totals (`ea_reported`, currently not populated because EA does not provide them). The worker refuses to start without a baseline.
+The baseline verifies the club identity, stores the available recent matches as `baseline` plus a club-stats snapshot, and sets the activation time. It creates no events, tweets, milestones, records, promotions or relegations. Only matches completed after activation are announced. Local career totals remain separate from EA member totals. The worker refuses to start without a baseline; existing installations must not reset it for V1.1.
+
+### Player identity and EA snapshots
+
+The worker polls both EA member endpoints every 15 minutes during an active session and every 60 minutes otherwise, configurable through `EA_MEMBER_ACTIVE_POLL_INTERVAL_MINUTES` and `EA_MEMBER_INACTIVE_POLL_INTERVAL_MINUTES`. The older `EA_MEMBER_POLL_INTERVAL_MINUTES`, if set, supplies both intervals unless explicitly overridden. Timestamped member responses and errors are stored separately from local match totals. Original member fields such as `prevGoals` and pro attributes are retained for inspection without assigning them unverified meanings. It binds a member to a stored match player only when their gamertag matches uniquely and exactly; duplicate or changed bindings are withheld. EA `proName` supplies the public character name and changes are persisted. Missing, duplicate or unsafe names suppress player announcements rather than exposing gamertags. An operator can supply `CHARACTER_NAME_OVERRIDES` as a JSON object mapping **match player IDs** to character names, for example `{"123456":"Example Name"}`. Overrides do not authorize an ambiguous or changed identity.
+
+Shared counters must agree between both member endpoints before advancing; missing, contradictory or decreasing counters retain their last trusted values. Raw polls remain stored for inspection. EA totals have **unverified historical scope** and must not be described as lifetime club careers or current-season totals.
+
+### Player appearances
+
+`PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED` defaults to `true`. The first complete, trustworthy member poll silently baselines the current roster; anyone already on that roster is never announced retroactively. A later league or playoff appearance is eligible only with an exact, unambiguous active identity and character name, a new member not known to have returned, no earlier archived appearance, and no intervening unresolved coverage gap. Automatic announcements additionally require matching trusted EA appearance counts of one, with no higher trusted count in earlier snapshots. Since EA's historical scope is unverified, these announcements say **first recorded competitive appearance**, not an all-time club debut.
+
+An operator who has independently verified a club debut may optionally set `PLAYER_DEBUT_CONFIRMATIONS` to a JSON object mapping the internal match-player ID to the verified match ID, e.g. `{"123456":"match-id"}`. This allows "debut" wording and does not override the identity, roster, archive, coverage or age safeguards. Set it before processing the match, or afterwards while the match is still within `MAX_TWEET_AGE_MINUTES`; no second post is made if a performance was already queued. Delayed member data can trigger a first-recorded announcement within the same age limit. Match-linked appearances combine any detected individual performance into one announcement, follow the result in the queue, and remain subject to normal publishing limits and deduplication. Uncertain identities and unsupported cases are withheld rather than guessed.
+
+### Synchronization and archive coverage
+
+Every adaptive match poll refreshes club overall statistics; member snapshots use the active/inactive intervals above. `RECONCILIATION_INTERVAL_HOURS` defaults to 6. Reconciliation also runs at startup and after a recorded outage; synchronization timestamps and failure counts persist across restarts. Polls do not overlap within a worker, and the existing database lock prevents multiple workers.
+
+The worker compares EA counter changes with competitive matches archived since a trusted observation, not with the club's pre-activation history. Player deltas are diagnostic because their EA scope is unverified. A saturated, non-overlapping recent-match window marks a possible gap. Confirmation requires a settled starting snapshot, a consistent club deficit and a matching observation at least 15 minutes later; an initial snapshot settles only after at least 15 minutes without new matches or counter changes. Missing fields, resets, conflicting competition scopes and lagging counters cannot confirm missing matches. Other counter-only suspicions remain pending rather than being classified as missing. Pending and confirmed gaps persist, break streak history and mark overlapping sessions incomplete. Confirmed gaps are not erased by later cumulative updates; independently verified EA milestones remain available.
+
+`npm run bot:status` reports successful synchronization times, EA and archive counts, discrepancies, gaps, failures, and separate cumulative and archive coverage health. Archive coverage remains unverified even when cumulative statistics are synchronized. A reconciliation using stored observations is required before a season report can be marked complete; a stale reconciliation, unresolved discrepancies or overlapping gaps prevents that claim.
 
 ### Achievements, milestones and records
 
@@ -93,26 +116,35 @@ Each poll compares the latest EA club statistics with the persisted snapshots, a
 - **Promotions / relegations** are announced only when EA's cumulative `promotions` / `relegations` counter increases (several increases between polls are combined). A division change alone never creates an announcement; the current division is added only when it agrees with the direction. They are not attributed to a match. Event ids: `club-promotion:<total>`, `club-relegation:<total>`, `club-best-division:<division>`.
 - **Counter anomalies:** a decreasing, invalid or contradictory counter (e.g. more wins than matches) is stored as an anomaly and never announced. A reset is accepted as the new basis (silently) only after two consecutive identical readings.
 - **Club milestones** (matches, wins, goals, promotions; clean sheets when EA provides them) use EA-reported totals and fire on threshold *crossings* (499 -> 501 wins triggers 500). Several crossed in one poll become one event (`club-milestone:wins-500+...`).
-- **Player milestones** (appearances, goals, assists, goalkeeper clean sheets) use totals tracked by this bot since it started and are always worded as tracked, never as all-time or career totals. A statistic EA did not report for a match never advances a milestone.
-- **Records** (biggest victory, heaviest defeat, most goals, highest-scoring match, longest confirmed winning/unbeaten streak, most goals / assists / contributions / saves by a player in a match) are *tracked records*: they are seeded silently from the available history and announced only when a later eligible match strictly beats the stored value and meets the configured minimum. Forfeits and (unless `POST_FRIENDLY_MATCHES`) friendlies are ignored. A streak counts only if an earlier match proves where it started; a streak record that merely extends itself is announced on multiples of 5.
-- Player claims join that player's performance tweet, match-level club records join the result tweet, and the rest are combined, so related achievements do not produce redundant tweets.
-- **Crash safety:** match records are written in `bot_complete_match` (same transaction as events and queue items). Snapshots, derived events and queue items are written by `bot_process_snapshot`, which takes an advisory lock and refuses to write if a newer snapshot exists. A crash before commit leaves no snapshot, so the next poll re-derives identical, conflict-safe events.
-- **AI/templates:** the AI receives structured `facts.achievement` statements and may not decide that an achievement happened; validation rejects promotion/relegation/record/milestone wording without a matching claim, untracked wording for tracked claims, all-time/career wording, missing milestone numbers and numbers not attached to the right claim. Falls back to deterministic templates.
+- **Player milestones** use EA-reported appearances, goals and assists, at intervals of 100 by default. `EA_APPEARANCE_MILESTONE_INTERVAL`, `EA_GOAL_MILESTONE_INTERVAL` and `EA_ASSIST_MILESTONE_INTERVAL` configure the intervals. The first trusted value per player and metric is silent; later threshold crossings are announced once, without attributing them to a particular match.
+- **Watches:** `MILESTONE_WATCH_ENABLED=true` and `MILESTONE_WATCH_DISTANCE=10` announce a player or configured club milestone once when the trusted total is within 10. Changing the distance or disabling watches is optional.
+- **Records:** match records are retained internally but not used for public record claims while historical coverage is incomplete.
+- **Crash safety:** match records are written in `bot_complete_match`. Club snapshots and EA member snapshots each commit their derived events and queue items atomically, with compare-and-swap protection against concurrent polls.
+- **AI/templates:** prompts receive relevant verified history as background, never as match statistics; public numeric claims remain subject to factual validation. EA player milestones and milestone watches use deterministic statements to avoid misleading attribution. Other events fall back to templates when AI output fails validation.
 
 Configuration: `ACHIEVEMENTS_ENABLED` (default `true`) and optional `ACHIEVEMENT_THRESHOLDS`, a JSON partial override, e.g.
 
 ```
-ACHIEVEMENT_THRESHOLDS={"clubMilestones":{"wins":[100,250,500]},"playerMilestones":{"goals":[10,25]},"recordMinimums":{"playerGoals":4}}
+ACHIEVEMENT_THRESHOLDS={"clubMilestones":{"wins":[100,250,500]},"recordMinimums":{"playerGoals":4}}
 ```
 
 Unknown keys or invalid numbers fail validation at startup. Defaults live in `src/config/achievements.ts`.
 
-Limitations: EA does not expose club clean sheets, season, or per-player career totals, so those milestones are unavailable; records and player milestones only cover matches the bot has seen (the baseline's recent matches plus later ones); milestones crossed in friendlies are not announced unless friendlies are enabled; an achievement whose claims do not verify against stored data is dropped rather than announced.
+Limitations: EA totals can include activity outside the locally retained matches; their scope and season boundaries remain unverified. An achievement whose claims do not verify is not announced. Match announcements identify league or playoff; no playoff placement, trophy or campaign completion is inferred. AI playoff match drafts cannot claim streaks or repeated playoff results because the available streak may include league matches.
+
+### Verified season calendar
+
+`SEASON_CALENDAR` may contain a JSON array of externally verified, non-overlapping intervals, e.g. `[{"id":"season-label","start":"2026-01-01T00:00:00Z","end":"2026-02-01T00:00:00Z"}]`. The ID is your verified label, not EA's unverified `season_id`. When configured, `bot:status` reports locally calculated league and playoff totals from up to 1,000 stored matches; friendlies are excluded. Results are incomplete unless you explicitly add `coverageVerifiedThrough`, an ISO timestamp asserting that every eligible match from the season start through that instant has been captured without gaps. They also remain incomplete if the query was truncated within the season, reconciliation is not current, or a gap overlaps the season. A calendar date alone does not establish coverage. This report does not feed public announcements.
 
 ### Limitations
 
-- A tweet left in `requires_review` needs manual resolution (check X, then mark it `published` or set it back to `pending` in `tweet_queue`).
-- Interception and forfeit mappings from EA remain unconfirmed, and EA season/club clean-sheet data is unavailable.
+- A read-only probe on December 14, 2026 returned the same ten league matches for `maxResultCount=10` and `20`; adding `offset=20` did not page the results. Other authorized pagination support is unverified. Unrecoverable matches remain gaps: no match details are invented. Old recovered matches still update the archive, but match announcements expire based on their original completion time.
+- A tweet left in `requires_review` needs manual resolution. Check X before marking a genuinely published tweet as published; only requeue reviewed, safe text when it is confirmed not to have been published.
+- Interception and forfeit mappings from EA remain unconfirmed. EA's all-time leaderboard returned a clean-sheet count, but its scope relative to overall club totals is unverified.
+
+### OpenAI reasoning models
+
+`OPENAI_MODEL` remains configurable. The existing Chat Completions request uses `temperature=0.9` and a 200-token completion budget by default. To test a reasoning model, explicitly set `OPENAI_REASONING_EFFORT` and `OPENAI_MAX_COMPLETION_TOKENS`; the request then omits temperature and sends `reasoning_effort`. OpenAI documents Chat Completions and `low` reasoning support for [gpt-5.4-mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini) and [gpt-5.5](https://developers.openai.com/api/docs/models/gpt-5.5). Evaluate the mini model first for cost and latency, with a larger completion budget (for example 1,000 tokens); compare the flagship only if quality requires it. Confirm account access and measure actual quality, latency, rejection rate and token usage before production. No model or production settings are changed automatically.
 
 
 ## Authorized match data
@@ -154,7 +186,7 @@ The Docker runtime starts `dist/src/index.js`.
 
 Set `OPENAI_API_KEY`, optionally `OPENAI_MODEL` (default `gpt-4o-mini`), and `AI_GENERATION_ENABLED=true`. Otherwise the deterministic templates are used.
 
-**Voice.** Football Twitter run by friends who take the team seriously and enjoy making fun of themselves: short, dry, confident, no praise sign-offs or motivational lines. The prompt rotates between single-line reactions, `FULL TIME |` announcements, emoji stat lists and dry commentary.
+**Voice.** Club media with football Twitter personality: professional announcements, genuine excitement and occasional dry or self-deprecating humour. The prompt rotates between single-line reactions, `FULL TIME |` announcements, emoji stat lists and commentary.
 
 **Facts, not context dumps.** The model never sees raw event data or internal IDs. For each event `src/generation/facts.ts` builds a fact sheet from verified matches available at or before that event: the scoreline (club first), derived values (goal difference, total goals, goal contributions, 10.0-rating count), ready-made stat lines, a confirmed streak (only if a breaking match is known), recent results, a verified callback to an earlier big win, and whether the featured player repeated an achievement from the previous match. Missing stats stay missing. If the match or score cannot be tied to the event, the AI is skipped and the template is used.
 

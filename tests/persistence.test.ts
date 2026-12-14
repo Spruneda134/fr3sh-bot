@@ -202,13 +202,21 @@ describe("persistent state, sessions, and polling", () => {
   });
 
   it("queues a session recap exactly once", async () => {
-    await repo.initializeBaseline({ matches: [], now: iso(-300) });
+    await repo.initializeBaseline({ matches: [match("a", iso(-195)), match("b", iso(-180)), match("c", iso(-150))], now: iso(-300) });
     const session = { id: "s-old", startAt: iso(-200), endAt: iso(-150), active: true, matchIds: ["a", "b", "c"], wins: 3, draws: 0, losses: 0, goalsFor: 9, goalsAgainst: 1, cleanSheets: 0, recapQueued: false };
     await repo.saveSession(session);
     const job = new PollMatchesJob(new MockProvider([]), repo, env);
     expect((await job.run()).queued).toBe(1);
     expect((await job.run()).queued).toBe(0);
     expect(await count("tweet_queue")).toBe(1);
+  });
+
+  it("does not publish an incomplete session recap when archived matches are missing", async () => {
+    await repo.initializeBaseline({ matches: [], now: iso(-300) });
+    await repo.saveSession({ id: "s-incomplete", startAt: iso(-200), endAt: iso(-150), active: true,
+      matchIds: ["a", "b", "c"], wins: 3, draws: 0, losses: 0, goalsFor: 9, goalsAgainst: 1, cleanSheets: 0, recapQueued: false });
+    expect((await new PollMatchesJob(new MockProvider([]), repo, env).run()).queued).toBe(0);
+    expect(await count("tweet_queue")).toBe(0);
   });
 });
 

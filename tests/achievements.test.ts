@@ -316,7 +316,7 @@ describe("AI factual validation for achievements", () => {
       milestones: new Map([["p1", [{ kind: "player_milestone" as const, scope: "bot_tracked" as const, metric: "goals", value: 10, threshold: 10, playerId: "p1", username: "Ace" }]]])
     })[0]!;
     expect(milestone.type).toBe("PLAYER_MILESTONE");
-    expect(templates.generate(milestone)).toMatch(/tracked by the bot \(not an all-time total\)/);
+    expect(templates.generate(milestone)).toMatch(/Tracked milestone:.*in recorded matches/);
   });
 });
 
@@ -372,7 +372,7 @@ function suite(name: string, make: () => Promise<{ repo: BotRepository; restart:
       expect((await repo.getSnapshots(1))[0]?.anomalies).toEqual([]);
     });
 
-    it("seeds records silently, then announces a later record once and survives restarts", async () => {
+    it("stores records without making unsupported historical claims and survives restarts", async () => {
       const fresh = match("new1", iso(-3), { clubScore: 9, opponentScore: 2 }, [{ playerId: "p1", username: "Ace", goals: 4, assists: 0 }]);
       const provider = new ClubProvider([old, fresh], club());
       const outcome = await new PollMatchesJob(provider, repo, env).run();
@@ -384,7 +384,7 @@ function suite(name: string, make: () => Promise<{ repo: BotRepository; restart:
       const events = (repo as MemoryRepository).events ?? undefined;
       if (events) {
         const result = events.get("match-result:new1");
-        expect(JSON.stringify(result?.data.claims)).toContain("biggest_victory");
+        expect(result?.data.claims).toBeUndefined();
       }
       expect(await new PollMatchesJob(provider, restart(), env).run()).toMatchObject({ newMatches: 0, events: 0 });
 

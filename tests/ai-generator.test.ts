@@ -80,6 +80,13 @@ describe("fact grounding", () => {
     expect(check("Bob has 4 goals.", bobEvent)).toMatch(/number 4/);
   });
 
+  it("does not mistake another verified number or background total for a match statistic", () => {
+    const context = ctx(bobEvent);
+    context.facts.historicalContext = { eaPlayer: { assists: 2, scope: "unverified" } };
+    expect(validateGeneratedTweet("Bob with 2 assists.", bobEvent, context)).toMatch(/assists count/);
+    expect(validateGeneratedTweet("Bob with 2 goals and 6 assists.", bobEvent, context)).toBeNull();
+  });
+
   it("rejects unverified numbers, including spelled-out ones", () => {
     expect(check("Fr3sh FC 9–2 DOCKERS UNITED. Fourteen shots.", win9)).toMatch(/spelled-out number "fourteen"|number/);
     expect(check("Fr3sh FC 9–2 DOCKERS UNITED. That's 12 goals.", win9)).toMatch(/number 12/);
@@ -119,6 +126,12 @@ describe("fact grounding", () => {
   it("rejects the generic phrases the account must avoid", () => {
     for (const text of ["Ace: incredible performance.", "Ace. Impressive stuff.", "Ace. Keep up the great work.", "Ace showed up when it mattered most."]) {
       expect(check(text, aceEvent)).toMatch(/banned|generic/);
+    }
+  });
+
+  it("rejects references to automation in public copy", () => {
+    for (const phrase of ["the bot", "our AI", "the automated system", "tracking software"]) {
+      expect(check(`Four goals from Ace, says ${phrase}.`, aceEvent)).toMatch(/automation/);
     }
   });
 
@@ -175,6 +188,48 @@ describe("fact grounding", () => {
 });
 
 describe("AiGenerator", () => {
+  it("uses explicit reasoning parameters without temperature when configured", async () => {
+    let request: Parameters<ChatClient["chat"]["completions"]["create"]>[0] | undefined;
+    const client: ChatClient = { chat: { completions: { async create(args) {
+      request = args;
+      return { choices: [{ message: { content: "Four goals from Ace." } }] };
+    } } } };
+    const generator = new AiGenerator("key", "gpt-5.5", true, client, 3, { reasoningEffort: "low", maxCompletionTokens: 1000 });
+    await generator.generateDetailed(aceEvent, ctx(aceEvent));
+    expect(request).toMatchObject({ model: "gpt-5.5", reasoning_effort: "low", max_completion_tokens: 1000 });
+    expect(request).not.toHaveProperty("temperature");
+  });
+
+  it("labels league and playoff match fallbacks and rejects AI text without the competition", async () => {
+    const playoff = match(5, { competitionType: "playoff", playerStats: [ace] });
+    const event = { ...resultEvent(playoff), data: { ...resultEvent(playoff).data, competitionType: "playoff" } };
+    const context = buildGenerationContext({ event, clubName: "Fr3sh FC", matches: [playoff] });
+    expect(validateGeneratedTweet("Fr3sh FC 2–1 Opp5.", event, context)).toMatch(/playoff/);
+    const result = await new AiGenerator("", "m", false).generateDetailed(event, context);
+    expect(result.text).toMatch(/playoff/i);
+    expect(result.text).not.toMatch(/three points/i);
+    const leagueEvent = { ...win9, data: { ...win9.data, competitionType: "league" } };
+    const league = await new AiGenerator("", "m", false).generateDetailed(leagueEvent, ctx(leagueEvent));
+    expect(league.text).toMatch(/\bleague\b/i);
+  });
+
+  it("rejects playoff streak claims when the verified run may include league matches", async () => {
+    const playoff = match(5, { competitionType: "playoff" });
+    const event = { ...resultEvent(playoff), data: { ...resultEvent(playoff).data, competitionType: "playoff" } };
+    const earlier = [match(1, { result: "loss" }), match(2), match(3)];
+    const context = buildGenerationContext({ event, clubName: "Fr3sh FC", matches: [...earlier, playoff] });
+    expect(context.facts.streak?.length).toBe(3);
+    for (const draft of ["Another playoff win, making it three in a row.", "Playoff win. 3 straight wins.", "Playoff win. 3 straight.", "Our third playoff win.", "A second win in the playoffs.", "Three playoff wins."]) {
+      expect(validateGeneratedTweet(draft, event, context)).toMatch(/playoff-specific streak or repeat/);
+    }
+    expect(validateGeneratedTweet("Playoff win: Fr3sh FC 2–1 Opp5.", event, context)).toBeNull();
+    const client = scripted(["Another playoff win, making it three in a row."]);
+    const result = await new AiGenerator("", "m", true, client, 1).generateDetailed(event, context);
+    expect(result.source).toBe("template");
+    expect(result.text).toMatch(/playoff/i);
+    expect(result.text).not.toMatch(/in a row/i);
+  });
+
   it("accepts a valid tweet and reports token usage", async () => {
     const client = scripted(["Fr3sh FC 9–2 DOCKERS UNITED.\n\nNine goals. Two 10.0 ratings."]);
     const generator = new AiGenerator("k", "m", true, client);

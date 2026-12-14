@@ -411,7 +411,8 @@ describe("gaming session simulation", () => {
       const h = await make();
       const provider = new FakeEa();
       provider.matches = [match("old", "2027-01-14T12:00:00Z")];
-      let job = new PollMatchesJob(provider, h.repo, env, { autoBaseline: true });
+      const namedEnv = { ...env, CHARACTER_NAME_OVERRIDES: JSON.stringify({ p1: "Ace", p2: "Bo", p4: "Dee" }) };
+      let job = new PollMatchesJob(provider, h.repo, namedEnv, { autoBaseline: true });
       const poll = async (iso: string, ...matches: Match[]) => {
         provider.matches.push(...matches);
         clock = at(iso);
@@ -438,7 +439,7 @@ describe("gaming session simulation", () => {
       expect((await session())?.matchIds).toEqual(["m1", "m2", "m3"]);
 
       // Restart in the middle of an active session.
-      job = new PollMatchesJob(provider, h.reopen(), env, { autoBaseline: true });
+      job = new PollMatchesJob(provider, h.reopen(), namedEnv, { autoBaseline: true });
       await poll("2027-01-16T02:00:00Z", m4);
       const continued = await session();
       expect(continued).toMatchObject({ id: created?.id, active: true, matchIds: ["m1", "m2", "m3", "m4"], wins: 2, draws: 1, losses: 1, goalsFor: 14, goalsAgainst: 6 });
@@ -453,7 +454,7 @@ describe("gaming session simulation", () => {
       expect((await session())?.active).toBe(false);
       await poll("2027-01-16T03:05:00Z");
       await poll("2027-01-16T03:30:00Z");
-      job = new PollMatchesJob(provider, h.reopen(), env, { autoBaseline: true });
+      job = new PollMatchesJob(provider, h.reopen(), namedEnv, { autoBaseline: true });
       await poll("2027-01-16T04:00:00Z");
 
       const recaps = await h.recapTexts();

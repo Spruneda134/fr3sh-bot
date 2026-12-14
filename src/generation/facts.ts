@@ -11,6 +11,7 @@ export interface PlayerFacts {
   goalContributions?: number;
   rating?: number;
   saves?: number;
+  cleanSheet?: boolean;
   /** Only present when the attempt count is known. */
   passing?: { attempts: number; accuracyPercent: number };
   /** Ready-to-use stat lines. Only known statistics appear. */
@@ -73,6 +74,14 @@ export interface FactSheet {
   achievement?: AchievementFacts;
   /** Verified session summary, derived from stored matches. */
   recap?: RecapSummary;
+  /** Verified source data for context only; EA player totals do not have a verified historical scope. */
+  historicalContext?: {
+    eaPlayer?: { appearances?: number; goals?: number; assists?: number; scope: "unverified" };
+    club?: { gamesPlayed?: number; wins?: number; goalsFor?: number };
+    upcoming?: { metric: string; current: number; threshold: number };
+    recentClubChanges?: { promotions?: number; relegations?: number };
+    playerForm?: { matches: number; goals?: number; assists?: number; averageRating?: number };
+  };
 }
 
 const DASH = "–";
@@ -104,6 +113,7 @@ export function playerFacts(stats: PlayerMatchStats, last5?: PlayerFacts["last5"
     goalContributions,
     rating: stats.rating,
     saves: stats.saves,
+    cleanSheet: stats.cleanSheet,
     passing: passingFacts,
     statLines,
     last5
@@ -191,6 +201,14 @@ export function buildFactSheet(input: FactInput): FactSheet {
     if (claims.length === 0) return unverified(event, clubName, "the club achievement has no verified claims");
     return { verified: true, eventType: event.type, club: clubName, recentResults: [], division: input.currentDivision, achievement: achievementFacts(claims, clubName) };
   }
+  if ((event.type === "PLAYER_MILESTONE" && !event.matchId) || event.type === "MILESTONE_WATCH") {
+    if (claims.length === 0 || claims.some(claim => claim.scope !== "ea_reported" || claim.threshold === undefined
+      || (claim.kind === "player_milestone" && (claim.previous === undefined || claim.previous >= claim.threshold || claim.value < claim.threshold))
+      || (claim.kind === "milestone_watch" && claim.value >= claim.threshold))) {
+      return unverified(event, clubName, "the EA milestone claims are incomplete or inconsistent");
+    }
+    return { verified: true, eventType: event.type, club: clubName, recentResults: [], achievement: achievementFacts(claims, clubName) };
+  }
   if (event.type === "SESSION_RECAP") {
     const ids = Array.isArray(event.data.matchIds) ? event.data.matchIds.map(String) : [];
     const byId = new Map(input.matches.map(m => [m.id, m]));
@@ -257,6 +275,22 @@ export function buildFactSheet(input: FactInput): FactSheet {
   if (isPlayerEvent) {
     const stats = current.playerStats.find(p => p.playerId === String(event.data.playerId));
     if (!stats) return unverified(event, clubName, "the featured player is not in the stored match");
+    if (event.type === "PLAYER_DEBUT") {
+      if (current.competitionType === "friendly" || !current.completed || event.data.username !== stats.username
+        || !["confirmed", "first_recorded"].includes(String(event.data.debutKind))
+        || (["goals", "assists", "rating", "saves", "cleanSheet"] as const).some(key => event.data[key] !== stats[key])) {
+        return unverified(event, clubName, "the appearance or its player statistics are not verified");
+      }
+      if (event.data.passing !== undefined) {
+        const passing = event.data.passing;
+        const verified = passingAccuracy(stats);
+        if (!passing || typeof passing !== "object" || !verified
+          || !("accuracyPercent" in passing) || !("attempts" in passing)
+          || passing.accuracyPercent !== Math.round(verified.accuracy) || passing.attempts !== verified.attempts) {
+          return unverified(event, clubName, "the appearance's passing statistics are not verified");
+        }
+      }
+    }
     sheet.player = playerFacts(stats, last5Of(stats.playerId, recent), { includePassing: Boolean(sheet.achievements?.includes("EXCEPTIONAL_PASSING")) });
     const engine = new EventEngine({ postFriendlyMatches: false, clubName });
     const before = previous[0];

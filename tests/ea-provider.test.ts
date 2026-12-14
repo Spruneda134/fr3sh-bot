@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EaProvider, mapPlayerStats } from "../src/providers/ea.provider.js";
+import { EaProvider, mapMemberStats, mapPlayerStats } from "../src/providers/ea.provider.js";
 import { collectInspectReport, renderInspectReport } from "../src/diagnostics/inspect-club.js";
 
 const options = { baseUrl: "https://proclubs.ea.com/api/fc", clubId: "55725", platform: "common-gen5" };
@@ -19,6 +19,44 @@ function matchPayload(id: string, goals: string, against: string) {
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("EA member statistics", () => {
+  it("retrieves the two endpoints independently and retains character names and reported statistics", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: URL) => {
+      calls.push(url.toString());
+      const extended = url.pathname.endsWith("/members/stats");
+      return json({ members: [{
+        name: "Player1", gamesPlayed: "100", goals: "20", assists: "9", ratingAve: "7.5",
+        manOfTheMatch: "4", proPos: "25", favoritePosition: "forward",
+        ...(extended ? { proName: "Ace", cleanSheetsDef: "2", cleanSheetsGK: "0", passesMade: "50", passSuccessRate: "75", tacklesMade: "4", tackleSuccessRate: "20", winRate: "40", shotSuccessRate: "30", redCards: "1", proOverall: "84" } : {})
+      }] });
+    }));
+    const provider = new EaProvider(options);
+    expect(await provider.getMemberStats()).toEqual([expect.objectContaining({
+      gamertag: "Player1", characterName: "Ace", appearances: 100, goals: 20, assists: 9, averageRating: 7.5,
+      playerOfTheMatch: 4, cleanSheetsDefender: 2, cleanSheetsGoalkeeper: 0, passesMade: 50,
+      passSuccessRate: 75, tacklesMade: 4, tackleSuccessRate: 20, winRate: 40, favoritePosition: "forward"
+    })]);
+    expect(await provider.getMemberCareerStats()).toEqual([expect.objectContaining({ gamertag: "Player1", appearances: 100, characterName: undefined })]);
+    expect(calls.map(url => new URL(url).pathname)).toEqual(["/api/fc/members/stats", "/api/fc/members/career/stats"]);
+    expect(calls.every(url => new URL(url).searchParams.get("clubId") === "55725")).toBe(true);
+  });
+
+  it("does not turn blank names or missing statistics into values and rejects ambiguous or invalid responses", () => {
+    expect(mapMemberStats({ members: [{ name: "Player", proName: "", goals: "" }] })[0]).toMatchObject({
+      gamertag: "Player", characterName: undefined, goals: undefined
+    });
+
+    expect(() => mapMemberStats({ members: [{ name: "Player" }, { name: "player" }] })).toThrow(/duplicate/);
+    expect(() => mapMemberStats({ members: [{ name: "Player", goals: "-1" }] })).toThrow(/invalid statistic/);
+    expect(() => mapMemberStats({})).toThrow(/members array/);
+  });
+  it("retains additional EA fields without assigning them a season or other unverified scope", () => {
+    const raw = { name: "Player", prevGoals: "12", proAttributes: { pace: "80" } };
+    expect(mapMemberStats({ members: [raw] })[0]?.raw).toEqual(raw);
+  });
+});
 
 describe("EaProvider club identity and stats", () => {
   it("verifies club identity via clubs/info", async () => {
@@ -142,6 +180,21 @@ describe("EaProvider request construction", () => {
       ["1", "win", "league", "Opponent A"],
       ["2", "draw", "friendly", "Opponent A"]
     ]);
+  });
+
+  it("rejects a match returned under conflicting competition types", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: URL) => {
+      const type = url.searchParams.get("matchType");
+      return json(type === "leagueMatch" || type === "playoffMatch" ? [matchPayload("same", "2", "1")] : []);
+    }));
+    await expect(new EaProvider(options).getRecentMatches()).rejects.toThrow(/conflicting competition/);
+  });
+
+  it("fails the poll rather than treating malformed match data as complete history", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: "unavailable" })));
+    await expect(new EaProvider(options).getRecentMatches()).rejects.toThrow(/not a match list/);
+    vi.stubGlobal("fetch", vi.fn(async () => json([{ matchId: "broken" }])));
+    await expect(new EaProvider(options).getRecentMatches()).rejects.toThrow(/invalid match/);
   });
 
   it("reports sanitized URL, status and a bounded excerpt on HTTP errors", async () => {
