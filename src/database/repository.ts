@@ -21,6 +21,11 @@ export interface QueueItem {
   xTweetId?: string;
 }
 
+export interface QueuedEvent {
+  event: DetectedEvent;
+  publicCopyVersion: number;
+}
+
 export interface PersistedState {
   activationAt: string;
   mode: PollMode;
@@ -244,6 +249,7 @@ export interface BotRepository {
   hasEvent(eventId: string): Promise<boolean>;
   recentTweets(limit?: number): Promise<string[]>;
   claimTweet(options: ClaimOptions): Promise<ClaimResult>;
+  getQueuedEvent(queueId: string, workerId: string): Promise<QueuedEvent | null>;
   markPublishStarted(queueId: string, workerId: string): Promise<boolean>;
   completeTweet(queueId: string, workerId: string, tweetId: string): Promise<boolean>;
   failTweet(queueId: string, workerId: string, input: FailTweetInput): Promise<boolean>;

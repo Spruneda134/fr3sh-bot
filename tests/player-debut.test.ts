@@ -203,6 +203,24 @@ describe("first-recorded player appearances", () => {
       evidence = await reopen().getPlayerDebutEvidence("new", "fresh", "NewTag", "Ace");
       expect(evidence).toMatchObject({ present: true, returned: true });
     });
+
+    it(`${label}: never treats an empty roster response as an existing-member baseline`, async () => {
+      const { repo } = await create();
+      const old = match("old", -1, [player("p", "Tag")]);
+      await repo.initializeBaseline({ matches: [old], snapshot: snapshot(100), now: stamp(0) });
+      const poll = async (at: number, members: EaMemberStats[]) => {
+        const state = await repo.getEaMemberState();
+        await repo.processEaMemberPoll({ at: stamp(at), expectedRevision: state.revision, memberStats: members,
+          careerStats: members, errors: [], identities: [], events: [], ttlMinutes: 60 });
+      };
+      await poll(1, []);
+      expect(await repo.getPlayerDebutEvidence("p", "old", "Tag", "Ace")).toMatchObject({ newMember: false });
+      await poll(2, [member("Tag", "Ace", 1)]);
+      expect(await repo.getPlayerDebutEvidence("p", "old", "Tag", "Ace")).toMatchObject({ baselineAt: stamp(2), newMember: false });
+      await poll(3, []);
+      await poll(4, [member("Tag", "Ace", 1)]);
+      expect(await repo.getPlayerDebutEvidence("p", "old", "Tag", "Ace")).toMatchObject({ returned: true });
+    });
   }
 });
 

@@ -15,6 +15,7 @@ import {
   type PlayerDebutEvidence,
   type ProcessSnapshotInput,
   type QueueItem,
+  type QueuedEvent,
   type RecordRow,
   type RecordUpdate,
   type RunRecord,
@@ -147,6 +148,10 @@ export class SupabaseRepository implements BotRepository {
       blocked: data.blocked as ClaimResult["blocked"],
       recovered: Number(data.recovered ?? 0)
     };
+  }
+
+  async getQueuedEvent(queueId: string, workerId: string): Promise<QueuedEvent | null> {
+    return this.call<QueuedEvent | null>("bot_get_queued_event", { queue_id: queueId, worker_id: workerId });
   }
 
   async markPublishStarted(queueId: string, workerId: string) {

@@ -11,6 +11,7 @@ import { QueueWorker } from "./queue/queue.worker.js";
 import { createSupabaseClient } from "./database/client.js";
 import { SupabaseOAuthTokenStore } from "./twitter/token-store.js";
 import { OAuthTokenManager } from "./twitter/oauth.js";
+import { characterOverrides } from "./services/ea-members.js";
 
 async function main() {
   const env = loadEnv();
@@ -55,6 +56,7 @@ async function main() {
     minSeconds: env.MIN_SECONDS_BETWEEN_TWEETS,
     timezone: env.TIMEZONE,
     maxRetries: env.MAX_PUBLISH_RETRIES,
+    characterNameOverrides: characterOverrides(env.CHARACTER_NAME_OVERRIDES),
     workerId
   });
 

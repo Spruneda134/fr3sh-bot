@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BotRepository, QueueItem } from "../database/repository.js";
 import type { TwitterPublisher } from "../twitter/publisher.js";
+import { publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
 
 export interface QueueWorkerOptions {
   maxPerDay: number;
@@ -9,6 +10,7 @@ export interface QueueWorkerOptions {
   maxRetries?: number;
   leaseSeconds?: number;
   workerId?: string;
+  characterNameOverrides?: Record<string, string>;
 }
 
 /** UTC instant of local midnight for `now` in the given IANA timezone. */
@@ -55,6 +57,30 @@ export class QueueWorker {
     });
     const item = claim.item;
     if (!item) return null;
+
+    const queued = await this.repository.getQueuedEvent(item.id, this.workerId);
+    if (!queued) throw new Error("Claimed queue item or its event is unavailable for publication validation.");
+    const members = await this.repository.getEaMemberState();
+    const names = publicPlayerNames(members, this.options.characterNameOverrides ?? {});
+    const event = queued.event;
+    const claims = Array.isArray(event.data.claims) ? event.data.claims : [];
+    const unsafeMilestone = claims.some(claim => !claim || typeof claim !== "object"
+      || (claim.kind === "player_milestone" && claim.scope !== "ea_reported"));
+    const playerId = typeof event.data.playerId === "string" ? event.data.playerId : undefined;
+    const name = playerId ? names.get(playerId) : undefined;
+    const problem = queued.publicCopyVersion !== 2 ? "public copy version requires review"
+      : unsafeMilestone || (event.type === "PLAYER_MILESTONE"
+        && !claims.some(claim => claim && typeof claim === "object" && claim.kind === "player_milestone" && claim.scope === "ea_reported"))
+        ? "local or unverified player milestone requires review"
+        : playerId && (!name || event.data.username !== name || !item.text.toLowerCase().includes(name.toLowerCase()))
+          ? "player identity or character name requires review"
+          : publicCopyProblem(item.text, members, names);
+    if (problem) {
+      if (!(await this.repository.failTweet(item.id, this.workerId, { status: "requires_review", attempts: item.attempts, error: problem }))) {
+        throw new Error("Could not hold the claimed queue item for review.");
+      }
+      return { ...item, status: "requires_review", lastError: problem };
+    }
 
     // Recorded before the network call: if the process dies after this point the tweet is never resent blindly.
     if (!(await this.repository.markPublishStarted(item.id, this.workerId))) return null;

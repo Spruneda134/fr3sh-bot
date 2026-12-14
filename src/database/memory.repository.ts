@@ -252,6 +252,12 @@ export class MemoryRepository implements BotRepository {
     return { item: { ...item }, recovered };
   }
 
+  async getQueuedEvent(queueId: string, workerId: string) {
+    const item = this.owned(queueId, workerId);
+    const event = item && this.events.get(item.eventId);
+    return event ? { event: structuredClone(event), publicCopyVersion: 2 } : null;
+  }
+
   private owned(queueId: string, workerId: string) {
     return this.queue.find(i => i.id === queueId && i.status === "processing" && i.claimedBy === workerId);
   }
@@ -407,6 +413,7 @@ export class MemoryRepository implements BotRepository {
       return members.length === career.length && new Set(members).size === members.length
         && members.every(name => name && career.filter(other => other === name).length === 1);
     });
+    const baseline = polls.findIndex(poll => poll.input.memberStats!.length > 0);
     const first = polls.findIndex(poll => poll.input.memberStats!.some(member => member.gamertag === gamertag));
     const latest = polls.at(-1);
     const target = this.stored.get(matchId)?.match;
@@ -421,8 +428,8 @@ export class MemoryRepository implements BotRepository {
       return member?.appearances !== undefined && member.appearances === career?.appearances ? [member.appearances] : [];
     });
     return {
-      baselineAt: polls[0]?.at, firstSeenAt: first < 0 ? undefined : polls[first]?.at, latestAt: latest?.at,
-      newMember: first > 0,
+      baselineAt: baseline < 0 ? undefined : polls[baseline]?.at, firstSeenAt: first < 0 ? undefined : polls[first]?.at, latestAt: latest?.at,
+      newMember: baseline >= 0 && first > baseline,
       highestAppearances: appearances.length ? Math.max(...appearances) : undefined,
       nameCollision: polls.some(({ input }) => input.memberStats!.some(member => member.gamertag !== gamertag
         && member.characterName?.toLowerCase() === characterName.toLowerCase())),

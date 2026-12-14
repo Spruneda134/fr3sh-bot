@@ -358,6 +358,52 @@ describe("queue worker crash safety", () => {
     expect(ambiguous?.status).toBe("requires_review");
   });
 
+  it("holds unsafe or stale queued player copy and local milestone claims before publication", async () => {
+    const p = { playerId: "p1", username: "PrivateTag" };
+    await repo.initializeBaseline({ matches: [match("old", iso(-60), {}, [p])], now: iso(-30) });
+    const state = await repo.getEaMemberState();
+    await repo.processEaMemberPoll({
+      at: iso(-1), expectedRevision: state.revision, errors: [], memberStats: [], careerStats: [],
+      identities: [{ playerId: "p1", gamertag: "PrivateTag", characterName: "Ace", active: true,
+        trusted: {}, milestoneBasis: {}, watchTargets: {} }], events: [], ttlMinutes: 60
+    });
+    const pub = publisher({ ok: true, tweetId: "42" });
+    const worker = new QueueWorker(repo, pub, { maxPerDay: 5, minSeconds: 0 });
+    await repo.enqueueEvent(event("gamertag"), "PrivateTag scored.");
+    expect((await worker.processOne())?.status).toBe("requires_review");
+    const stale = { ...event("stale"), type: "HAT_TRICK", data: { playerId: "p1", username: "Previous Name" } };
+    await repo.enqueueEvent(stale, "Previous Name scored three.");
+    expect((await worker.processOne())?.status).toBe("requires_review");
+    const merged = { ...event("merged"), data: { claims: [{ kind: "player_milestone", scope: "bot_tracked" }] } };
+    await repo.enqueueEvent(merged, "A milestone.");
+    expect((await worker.processOne())?.status).toBe("requires_review");
+    expect(pub.publish).not.toHaveBeenCalled();
+    const current = { ...event("current"), type: "HAT_TRICK", data: { playerId: "p1", username: "Ace" } };
+    await repo.enqueueEvent(current, "Ace scored three.");
+    expect((await worker.processOne())?.status).toBe("published");
+    expect(pub.publish).toHaveBeenCalledOnce();
+  });
+
+  it("fails closed when publication-time identity data cannot be retrieved", async () => {
+    await repo.initializeBaseline({ matches: [], now: iso(-120) });
+    await repo.enqueueEvent(event("unavailable"), "A result.");
+    const broken: BotRepository = Object.create(repo, { getEaMemberState: { value: async () => { throw new Error("database unavailable"); } } });
+    const pub = publisher({ ok: true, tweetId: "42" });
+    await expect(new QueueWorker(broken, pub, { maxPerDay: 5, minSeconds: 0 }).processOne()).rejects.toThrow("database unavailable");
+    expect(pub.publish).not.toHaveBeenCalled();
+    const row = await ctx.db.query<{ publish_started_at: string | null }>("select publish_started_at from tweet_queue");
+    expect(row.rows[0]?.publish_started_at).toBeNull();
+  });
+
+  it("rejects older public-copy versions even if they were requeued", async () => {
+    await repo.initializeBaseline({ matches: [], now: iso(-120) });
+    await repo.enqueueEvent(event("old-copy"), "A result.");
+    await ctx.db.exec("update tweet_queue set public_copy_version = 1");
+    const pub = publisher({ ok: true, tweetId: "42" });
+    expect((await new QueueWorker(repo, pub, { maxPerDay: 5, minSeconds: 0 }).processOne())?.status).toBe("requires_review");
+    expect(pub.publish).not.toHaveBeenCalled();
+  });
+
   it("computes the start of the local day in the configured timezone", () => {
     const start = startOfDayInTimezone(new Date("2027-01-15T03:30:00Z"), "America/Chicago");
     expect(start.toISOString()).toBe("2027-01-14T06:00:00.000Z");
