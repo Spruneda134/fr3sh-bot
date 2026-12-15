@@ -117,6 +117,14 @@ export class MemoryRepository implements BotRepository {
       .sort((a, b) => a.completedAt.localeCompare(b.completedAt) || a.id.localeCompare(b.id));
   }
 
+  async listUnreportedMatches(since: string, through: string) {
+    return [...this.stored.values()]
+      .filter(({ match, status }) => status === "processed" && match.completed && match.competitionType !== "friendly"
+        && Date.parse(match.completedAt) > Date.parse(since) && Date.parse(match.completedAt) <= Date.parse(through)
+        && !this.events.has(`match-result:${match.id}`) && !this.queue.some(q => q.eventId === `match-result:${match.id}`))
+      .map(({ match }) => structuredClone(match));
+  }
+
   async getMatches(limit = 200) {
     return [...this.stored.values()]
       .map(entry => structuredClone(entry.match))
@@ -164,11 +172,11 @@ export class MemoryRepository implements BotRepository {
     if (this.events.has(event.id)) return { stored: false, queued: false };
     const { text, ...rest } = event;
     this.events.set(event.id, rest);
-    const queued = !event.suppressedReason && Boolean(text) && this.pushQueueItem(event.id, text!, event.priority, ttlMinutes, event.dependsOnEventId);
+    const queued = !event.suppressedReason && Boolean(text) && this.pushQueueItem(event.id, text!, event.priority, ttlMinutes, event.dependsOnEventId, event.expiresAt);
     return { stored: true, queued };
   }
 
-  private pushQueueItem(eventId: string, text: string, priority: number, ttlMinutes = 360, dependsOnEventId?: string) {
+  private pushQueueItem(eventId: string, text: string, priority: number, ttlMinutes = 360, dependsOnEventId?: string, expiresAt?: string) {
     if (this.queue.some(item => item.eventId === eventId)) return false;
     const now = this.now();
     this.queue.push({
@@ -181,17 +189,13 @@ export class MemoryRepository implements BotRepository {
       attempts: 0,
       nextAttemptAt: now.toISOString(),
       createdAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + ttlMinutes * 60_000).toISOString()
+      expiresAt: expiresAt ?? new Date(now.getTime() + ttlMinutes * 60_000).toISOString()
     });
     return true;
   }
 
   async enqueueEvent(event: EventWithText, text: string, options: { sessionId?: string; ttlMinutes?: number } = {}) {
-    let queued = false;
-    if (!this.events.has(event.id)) {
-      this.events.set(event.id, event);
-      queued = this.pushQueueItem(event.id, text, event.priority, options.ttlMinutes, event.dependsOnEventId);
-    }
+    const queued = this.storeEvent({ ...event, text }, options.ttlMinutes).queued;
     const session = options.sessionId ? this.sessions.get(options.sessionId) : undefined;
     if (session) {
       session.recapQueued = true;
@@ -215,7 +219,7 @@ export class MemoryRepository implements BotRepository {
   async claimTweet(options: ClaimOptions): Promise<ClaimResult> {
     const nowMs = this.now().getTime();
     for (const item of this.queue) {
-      if ((item.status === "pending" || item.status === "retrying") && item.expiresAt && new Date(item.expiresAt).getTime() < nowMs) {
+      if ((item.status === "pending" || item.status === "retrying") && item.expiresAt && new Date(item.expiresAt).getTime() <= nowMs) {
         item.status = "expired";
         item.lastError = "expired before publication";
       }
@@ -234,17 +238,22 @@ export class MemoryRepository implements BotRepository {
     }
     if (this.queue.some(item => item.status === "processing")) return { blocked: "publishing_in_progress", recovered };
     const dayStart = new Date(options.dayStart).getTime();
-    if (this.published.filter(p => new Date(p.publishedAt).getTime() >= dayStart).length >= options.maxPerDay) return { blocked: "daily_limit", recovered };
+    const publishedToday = this.published.filter(p => new Date(p.publishedAt).getTime() >= dayStart).length;
+    if (publishedToday >= options.maxPerDay) return { blocked: "daily_limit", recovered };
     const last = this.published.reduce((max, p) => Math.max(max, new Date(p.publishedAt).getTime()), 0);
     if (options.minSeconds > 0 && last > nowMs - options.minSeconds * 1000) return { blocked: "min_spacing", recovered };
 
     // A dependent item waits only while its dependency can still publish; a failed, expired or missing dependency releases it.
     const waiting = new Set(this.queue.filter(i => ["pending", "retrying", "processing"].includes(i.status)).map(i => i.eventId));
-    const item = this.queue
+    const eligible = this.queue
       .filter(i => (i.status === "pending" || i.status === "retrying") && new Date(i.nextAttemptAt).getTime() <= nowMs)
-      .filter(i => !i.dependsOnEventId || !waiting.has(i.dependsOnEventId))
-      .sort((a, b) => a.priority - b.priority || a.createdAt.localeCompare(b.createdAt))[0];
-    if (!item) return { recovered };
+      .filter(i => !i.dependsOnEventId || !waiting.has(i.dependsOnEventId));
+    const reserved = publishedToday >= options.maxPerDay - Math.min(options.maxPerDay, options.resultReserve ?? 0);
+    const isResult = (i: QueueItem) => i.eventId.startsWith("match-result:");
+    const item = this.queue
+      .filter(i => eligible.includes(i) && (!reserved || isResult(i)))
+      .sort((a, b) => Number(isResult(b)) - Number(isResult(a)) || a.priority - b.priority || a.createdAt.localeCompare(b.createdAt))[0];
+    if (!item) return { ...(reserved && eligible.length ? { blocked: "result_reserve" as const } : {}), recovered };
     item.status = "processing";
     item.claimedBy = options.workerId;
     item.leaseExpiresAt = new Date(nowMs + options.leaseSeconds * 1000).toISOString();
@@ -465,14 +474,48 @@ export class MemoryRepository implements BotRepository {
       .map(match => structuredClone(match));
   }
 
-  async getStatus() {
+  async getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }) {
     const count = (values: string[]) => values.reduce<Record<string, number>>((acc, v) => ({ ...acc, [v]: (acc[v] ?? 0) + 1 }), {});
+    const eligible = [...this.stored.values()].filter(({ match, status }) =>
+      status !== "baseline" && match.completed && match.competitionType !== "friendly");
+    const publishedToday = options ? this.published.filter(p => Date.parse(p.publishedAt) >= Date.parse(options.dayStart)).length : 0;
+    const unpublished = eligible.flatMap(({ match, status }) => {
+      const eventId = `match-result:${match.id}`;
+      const event = this.events.get(eventId);
+      const queue = this.queue.find(item => item.eventId === eventId);
+      if (this.published.some(item => item.queueId === queue?.id)) return [];
+      const tooOld = options && Date.parse(match.completedAt) <= Date.parse(options.now) - options.maxAgeMinutes * 60_000;
+      let reason: string;
+      if (queue) {
+        const waiting = queue.status === "pending" || queue.status === "retrying";
+        reason = waiting && options && queue.expiresAt && Date.parse(queue.expiresAt) <= Date.parse(options.now) ? "expired before publication"
+          : waiting && options?.publishingEnabled === false ? "publishing disabled or dry-run"
+            : waiting && options && publishedToday >= options.maxPerDay ? "daily publication limit reached"
+              : queue.lastError ?? (queue.status === "published" ? "published status has no publication record; review required" : queue.status);
+      } else {
+        reason = event?.suppressedReason ?? (event ? "event has no queue item"
+          : status === "pending" ? "match processing pending" : tooOld ? "match announcement is too old" : "result event missing");
+      }
+      return [{ matchId: match.id, completedAt: match.completedAt, queueStatus: queue?.status,
+        attempts: queue?.attempts, nextAttemptAt: queue?.nextAttemptAt, reason }];
+    });
+    const unpublishedAnnouncements = [...this.events.values()].reverse().flatMap(event => {
+      const queue = this.queue.find(item => item.eventId === event.id);
+      if (this.published.some(item => item.queueId === queue?.id)) return [];
+      return [{ eventId: event.id, status: queue?.status ?? (event.suppressedReason ? "suppressed" : "queued"),
+        reason: queue?.lastError ?? event.suppressedReason ?? (queue ? queue.status : "event has no queue item") }];
+    }).slice(0, 100);
     return {
       queue: count(this.queue.map(i => i.status)),
       matches: count([...this.stored.values()].map(e => e.status)),
       events: this.events.size,
       suppressedEvents: [...this.events.values()].filter(e => (e as { suppressedReason?: string }).suppressedReason).length,
-      published: this.published.length
+      published: this.published.length,
+      reporting: { eligible: eligible.length, published: eligible.length - unpublished.length, unpublishedCount: unpublished.length,
+        resultEventMissing: eligible.filter(({ match }) => !this.events.has(`match-result:${match.id}`)).length, unpublished },
+      unpublishedAnnouncements,
+      ...(options ? { publicationCapacity: { limit: options.maxPerDay, publishedToday,
+        remaining: Math.max(0, options.maxPerDay - publishedToday), resultReserve: Math.min(options.resultReserve, options.maxPerDay) } } : {})
     };
   }
 }

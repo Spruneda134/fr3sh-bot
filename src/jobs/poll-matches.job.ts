@@ -77,6 +77,7 @@ export class PollMatchesJob {
     if (this.running) return { ...EMPTY };
     this.running = true;
     let state: PersistedState | null = null;
+    let matchSynced = false;
     try {
       state = await this.repository.getState();
       if (!state) {
@@ -96,6 +97,7 @@ export class PollMatchesJob {
       const previouslyArchived = await this.repository.getMatches(200);
       const retrieved = await this.provider.getRecentMatches();
       const inserted = await this.repository.ingestMatches(retrieved.filter(m => m.completed));
+      matchSynced = true;
       const pending = await this.repository.listPendingMatches();
 
       const performance = performanceConfigFromEnv(this.env);
@@ -120,8 +122,15 @@ export class PollMatchesJob {
         && match.competitionType !== "friendly" && now.getTime() >= Date.parse(match.completedAt)
         && now.getTime() - Date.parse(match.completedAt) < this.env.MAX_TWEET_AGE_MINUTES * 60_000
         && match.playerStats.some(player => !beforeMembers.identities.some(identity => identity.playerId === player.playerId)));
-      const memberResult = await this.processEaMembers(now, achievements, generator, division, active,
-        (!syncBefore.lastMemberAt && !syncBefore.memberUnavailable) || Boolean(needsIdentity && !syncBefore.memberUnavailable));
+      let memberResult: Awaited<ReturnType<PollMatchesJob["processEaMembers"]>>;
+      try {
+        memberResult = await this.processEaMembers(now, achievements, generator, division, active,
+          (!syncBefore.lastMemberAt && !syncBefore.memberUnavailable) || Boolean(needsIdentity && !syncBefore.memberUnavailable));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown member synchronization error";
+        memberResult = { state: await this.repository.getEaMemberState(), events: 0, queued: 0,
+          warnings: [`Member synchronization failed: ${message}`], success: false, failed: true, attempted: true, supported: true };
+      }
       const memberState = memberResult.state;
       const names = publicPlayerNames(memberState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
       const historicalSnapshots = await this.repository.getSnapshots(20);
@@ -145,7 +154,7 @@ export class PollMatchesJob {
         previous: syncBefore, now, activationAt: state.activationAt, retrieved, previouslyArchived,
         club: clubResult?.latest, clubAnomalies: clubResult?.anomalies ?? [], members: memberState,
         memberSuccess: memberResult.success, memberAttempted: memberResult.attempted, memberFailed: memberResult.failed,
-        failed: Boolean(snapshotError),
+        clubError: snapshotError,
         memberWarnings: memberResult.warnings, memberSupported: memberResult.supported,
         previousSnapshot: historicalSnapshots[0], recovered: state.consecutiveFailures > 0
       });
@@ -217,7 +226,8 @@ export class PollMatchesJob {
         const events: EventWithText[] = [];
         const expired = age >= this.env.MAX_TWEET_AGE_MINUTES * 60_000;
         for (const original of applyAnnouncementPolicy(publicEvents, performance)) {
-          const event = { ...original, data: { ...original.data, competitionType: match.competitionType } };
+          const event = { ...original, expiresAt: new Date(Date.parse(match.completedAt) + this.env.MAX_TWEET_AGE_MINUTES * 60_000).toISOString(),
+            data: { ...original.data, competitionType: match.competitionType } };
           if (expired) {
             events.push({ ...event, matchId: event.matchId ?? match.id, suppressedReason: "match announcement is too old" });
             continue;
@@ -259,6 +269,30 @@ export class PollMatchesJob {
         });
         eventCount += result.events;
         queuedCount += result.queued;
+      }
+
+      const recentUnreported = await this.repository.listUnreportedMatches(
+        new Date(now.getTime() - this.env.MAX_TWEET_AGE_MINUTES * 60_000).toISOString(), now.toISOString());
+      for (const match of recentUnreported) {
+        const result = engine.detect(match).find(event => event.id === `match-result:${match.id}`);
+        if (!result) continue;
+        const event = { ...result, expiresAt: new Date(Date.parse(match.completedAt) + this.env.MAX_TWEET_AGE_MINUTES * 60_000).toISOString(),
+          data: { ...result.data, competitionType: match.competitionType } };
+        const known = publicMatches(await this.repository.getMatches(), names);
+        const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known,
+          currentDivision: division, historical: this.historicalContext(memberState, names, historicalSnapshots) });
+        const text = (await generator.generateDetailed(event, context)).text;
+        const problem = publicCopyProblem(text, memberState, names);
+        if (problem) {
+          publicWarnings.push(problem);
+          await this.repository.enqueueEvent({ ...event, suppressedReason: problem }, text);
+          continue;
+        }
+        const age = now.getTime() - Date.parse(match.completedAt);
+        if (await this.repository.enqueueEvent(event, text, { ttlMinutes: Math.floor(this.env.MAX_TWEET_AGE_MINUTES - age / 60_000) })) {
+          eventCount++;
+          queuedCount++;
+        }
       }
 
       if (this.env.PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED && (memberResult.success || Object.keys(confirmations).length > 0)) {
@@ -317,6 +351,13 @@ export class PollMatchesJob {
         await this.repository.recordRun({ outcome: "error", error: message, backoffUntil });
         const sync = await this.repository.getSyncState();
         sync.consecutiveFailures++;
+        if (matchSynced) {
+          sync.lastMatchAt = now.toISOString();
+          sync.matchError = undefined;
+          sync.pollError = message;
+        } else {
+          sync.matchError = message;
+        }
         if (!(await this.repository.saveSyncState(sync))) throw new Error("Synchronization state changed concurrently.");
       } catch {
         // The database itself may be the failure; the original error is what matters.
@@ -490,47 +531,60 @@ export class PollMatchesJob {
     const errors: string[] = [];
     for (const [index, result] of results.entries()) {
       if (result.status === "rejected") {
-        const status = result.reason instanceof EaHttpError ? `HTTP ${result.reason.status}` : "request or response validation failed";
+        const detail = result.reason instanceof Error
+          ? result.reason.message.replace(/https?:\/\/\S+/gi, "[url]").replace(/(token|secret|key|authorization)["':=\s]+[^\s,}]+/gi, "$1=[redacted]").slice(0, 300)
+          : "unknown error";
+        const status = result.reason instanceof EaHttpError ? `HTTP ${result.reason.status}` : `request or response validation failed: ${detail}`;
         errors.push(`${index === 0 ? "members/stats" : "members/career/stats"}: ${status}`);
       }
     }
     const memberStats = results[0]?.status === "fulfilled" ? results[0].value : undefined;
     const careerStats = results[1]?.status === "fulfilled" ? results[1].value : undefined;
-    const evaluated = evaluateMembers({
-      state, memberStats, careerStats, overrides: characterOverrides(this.env.CHARACTER_NAME_OVERRIDES),
-      clubId: `${this.env.CLUB_PLATFORM}:${this.env.CLUB_ID}`, clubName: this.env.CLUB_NAME,
-      intervals: { goals: this.env.EA_GOAL_MILESTONE_INTERVAL, assists: this.env.EA_ASSIST_MILESTONE_INTERVAL, appearances: this.env.EA_APPEARANCE_MILESTONE_INTERVAL },
-      watchDistance: this.env.MILESTONE_WATCH_DISTANCE, watchEnabled: this.env.MILESTONE_WATCH_ENABLED,
-      announcementsEnabled: achievements.enabled
-    });
-    const nextState = { ...state, identities: evaluated.identities };
-    const names = publicPlayerNames(nextState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
-    const known = publicMatches(await this.repository.getMatches(), names);
-    const recentTweets = safeRecentTweets(await this.repository.recentTweets(8), nextState, names);
-    const snapshots = await this.repository.getSnapshots(20);
-    const events: EventWithText[] = [];
-    for (const event of evaluated.events) {
-      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division, recentTweets,
-        historical: this.historicalContext(nextState, names, snapshots) });
-      if (!context.facts.verified) throw new Error("EA milestone failed factual verification.");
-      const text = (await generator.generateDetailed(event, context)).text;
-      const problem = publicCopyProblem(text, nextState, names);
-      if (problem) throw new Error(problem);
-      events.push({ ...event, text });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const evaluated = evaluateMembers({
+        state, memberStats, careerStats, overrides: characterOverrides(this.env.CHARACTER_NAME_OVERRIDES),
+        clubId: `${this.env.CLUB_PLATFORM}:${this.env.CLUB_ID}`, clubName: this.env.CLUB_NAME,
+        intervals: { goals: this.env.EA_GOAL_MILESTONE_INTERVAL, assists: this.env.EA_ASSIST_MILESTONE_INTERVAL, appearances: this.env.EA_APPEARANCE_MILESTONE_INTERVAL },
+        watchDistance: this.env.MILESTONE_WATCH_DISTANCE, watchEnabled: this.env.MILESTONE_WATCH_ENABLED,
+        announcementsEnabled: achievements.enabled
+      });
+      const nextState = { ...state, identities: evaluated.identities };
+      const names = publicPlayerNames(nextState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
+      const known = publicMatches(await this.repository.getMatches(), names);
+      const recentTweets = safeRecentTweets(await this.repository.recentTweets(8), nextState, names);
+      const snapshots = await this.repository.getSnapshots(20);
+      const events: EventWithText[] = [];
+      for (const event of evaluated.events) {
+        const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division, recentTweets,
+          historical: this.historicalContext(nextState, names, snapshots) });
+        if (!context.facts.verified) throw new Error("EA milestone failed factual verification.");
+        const text = (await generator.generateDetailed(event, context)).text;
+        const problem = publicCopyProblem(text, nextState, names);
+        if (problem) throw new Error(problem);
+        events.push({ ...event, text });
+      }
+      const saved = await this.repository.processEaMemberPoll({
+        at: now.toISOString(), expectedRevision: state.revision, memberStats, careerStats,
+        errors: [...errors, ...evaluated.warnings], identities: evaluated.identities, events, ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES
+      });
+      state = await this.repository.getEaMemberState();
+      if (saved.stale && state.lastPollAt && Date.parse(state.lastPollAt) >= now.getTime()) {
+        return { state, events: saved.events, queued: saved.queued,
+          warnings: [...errors, ...evaluated.warnings, "EA member poll was superseded by a newer or simultaneous observation."],
+          success: false, failed: true, attempted: true, supported: true };
+      }
+      if (!saved.stale || attempt === 1) {
+        return { state, events: saved.events, queued: saved.queued, warnings: [...errors, ...evaluated.warnings, ...(saved.stale ? ["EA member snapshot changed concurrently; this poll was not stored after retry."] : [])],
+          success: errors.length === 0 && !saved.stale, failed: errors.length > 0 || saved.stale, attempted: true, supported: true };
+      }
     }
-    const saved = await this.repository.processEaMemberPoll({
-      at: now.toISOString(), expectedRevision: state.revision, memberStats, careerStats,
-      errors: [...errors, ...evaluated.warnings], identities: evaluated.identities, events, ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES
-    });
-    state = await this.repository.getEaMemberState();
-    return { state, events: saved.events, queued: saved.queued, warnings: [...errors, ...evaluated.warnings, ...(saved.stale ? ["EA member snapshot changed concurrently; this poll was not stored."] : [])],
-      success: errors.length === 0 && !saved.stale, failed: errors.length > 0 || saved.stale, attempted: true, supported: true };
+    throw new Error("Member synchronization retry exhausted.");
   }
 
   private async reconcile(input: {
     previous: SyncState; now: Date; activationAt: string; retrieved: Match[]; previouslyArchived: Match[];
     club?: ClubSnapshot; clubAnomalies: string[]; members: EaMemberState;
-    memberSuccess: boolean; memberAttempted: boolean; memberFailed: boolean; memberWarnings: string[]; memberSupported: boolean; failed: boolean;
+    memberSuccess: boolean; memberAttempted: boolean; memberFailed: boolean; memberWarnings: string[]; memberSupported: boolean; clubError?: string;
     previousSnapshot?: StoredSnapshot; recovered: boolean;
   }): Promise<SyncState> {
     let sync = structuredClone(input.previous);
@@ -538,6 +592,9 @@ export class PollMatchesJob {
     const gap = possibleGap({ state: sync, activationAt: input.activationAt, now, retrieved: input.retrieved, previouslyArchived: input.previouslyArchived });
     if (gap) sync.gaps.push(gap);
     sync.lastMatchAt = now;
+    sync.matchError = undefined;
+    sync.pollError = undefined;
+    sync.clubError = input.clubError;
     if (!sync.clubAnchor && input.previousSnapshot && input.previousSnapshot.anomalies.length === 0
       && comparableClubDeltas(input.previousSnapshot.snapshot, input.previousSnapshot.snapshot, []).consistent
       && Date.parse(input.previousSnapshot.at) >= Date.parse(input.activationAt) && Date.parse(input.previousSnapshot.at) <= input.now.getTime()) {
@@ -576,7 +633,7 @@ export class PollMatchesJob {
         sync.memberAnchor = { at: now, identities: input.members.identities };
       }
     }
-    const failed = input.failed || Boolean(sync.memberUnavailable);
+    const failed = Boolean(input.clubError) || Boolean(sync.memberUnavailable);
     const due = !sync.lastFullAt || input.now.getTime() - Date.parse(sync.lastFullAt) >= this.env.RECONCILIATION_INTERVAL_HOURS * 3_600_000;
     if (input.club && !sync.clubWarnings?.length && sync.clubAnchor && !failed && (!input.memberSupported || (sync.lastMemberAt && sync.memberAnchor))
       && (this.startupReconciliation || input.recovered || sync.consecutiveFailures > 0 || due)) {

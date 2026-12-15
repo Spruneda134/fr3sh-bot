@@ -49,6 +49,7 @@ export interface StatePatch {
 
 export interface EventWithText extends DetectedEvent {
   text?: string;
+  expiresAt?: string;
   /** The event is recorded but not queued; the reason is stored with it. */
   suppressedReason?: string;
   /** Event whose queue item must be settled (not pending/retrying/processing) before this one is claimed. */
@@ -102,9 +103,10 @@ export interface ClaimOptions {
   maxPerDay: number;
   minSeconds: number;
   leaseSeconds: number;
+  resultReserve?: number;
 }
 
-export type ClaimBlock = "publishing_in_progress" | "daily_limit" | "min_spacing";
+export type ClaimBlock = "publishing_in_progress" | "daily_limit" | "min_spacing" | "result_reserve";
 
 export interface ClaimResult {
   item?: QueueItem;
@@ -227,6 +229,9 @@ export interface SyncState {
   warnings?: string[];
   clubWarnings?: string[];
   memberUnavailable?: boolean;
+  matchError?: string;
+  clubError?: string;
+  pollError?: string;
 }
 
 export interface BotRepository {
@@ -241,6 +246,7 @@ export interface BotRepository {
   /** Idempotent; returns the ids of matches that were newly stored. */
   ingestMatches(matches: Match[]): Promise<string[]>;
   listPendingMatches(): Promise<Match[]>;
+  listUnreportedMatches(since: string, through: string): Promise<Match[]>;
   getMatches(limit?: number): Promise<Match[]>;
   /** Atomically stores events + queue items + session + state and marks the match processed. */
   completeMatch(input: CompleteMatchInput): Promise<{ already: boolean; events: number; queued: number }>;
@@ -273,7 +279,7 @@ export interface BotRepository {
   getSyncState(): Promise<SyncState>;
   saveSyncState(state: SyncState): Promise<boolean>;
   getMatchesBetween(start: string, end: string): Promise<Match[]>;
-  getStatus(): Promise<Record<string, unknown>>;
+  getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }): Promise<Record<string, unknown>>;
 }
 
 export class RepositoryError extends Error {

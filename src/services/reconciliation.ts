@@ -168,7 +168,10 @@ export function synchronizationHealth(state: SyncState, now: Date, archivedMatch
     const elapsed = value ? now.getTime() - Date.parse(value) : Infinity;
     return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : Infinity;
   };
-  const offline = age(state.lastMatchAt) > 2 * 60 * 60_000 || state.consecutiveFailures >= 3;
+  const offline = age(state.lastMatchAt) > 2 * 60 * 60_000;
+  const matchHealth = offline ? "offline" : state.matchError ? "degraded" : "healthy";
+  const clubHealth = age(state.lastClubAt) > 2 * 60 * 60_000 ? "offline" : state.clubError || state.clubWarnings?.length ? "degraded" : "healthy";
+  const playerHealth = age(state.lastMemberAt) > 2 * 60 * 60_000 ? "offline" : state.memberUnavailable || state.warnings?.length ? "degraded" : "healthy";
   const cumulative = offline ? "offline" : state.consecutiveFailures > 0 || !state.lastClubAt || !state.lastMemberAt ? "degraded"
     : state.discrepancies.length || state.warnings?.length || state.clubWarnings?.length ? "pending verification" : "synchronized";
   const coverage = offline ? "offline" : state.gaps.some(gap => gap.status === "confirmed") ? "degraded"
@@ -180,6 +183,8 @@ export function synchronizationHealth(state: SyncState, now: Date, archivedMatch
     pendingVerification: state.candidate, warnings: [...(state.clubWarnings ?? []), ...(state.warnings ?? [])],
     confirmedMissingMatches: state.gaps.reduce((sum, gap) => sum + (gap.status === "confirmed" ? gap.missingMatches ?? 0 : 0), 0),
     unresolvedCoverageGaps: state.gaps, consecutiveFailures: state.consecutiveFailures,
+    matchHealth, clubHealth, playerHealth,
+    failureReasons: { match: state.matchError, club: state.clubError, player: state.warnings ?? [], poll: state.pollError },
     cumulativeHealth: cumulative, archiveCoverageHealth: coverage,
     coverageNote: "Complete historical archive coverage has not been established by cumulative synchronization."
   };

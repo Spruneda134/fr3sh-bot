@@ -239,7 +239,7 @@ describe("member polling and persistence", () => {
       provider.goals = 101;
       provider.getMemberCareerStats = async () => { throw new Error("unavailable"); };
       const result = await new PollMatchesJob(provider, repo, env).run(new Date("2026-12-14T12:31:00Z"));
-      expect(result.memberWarnings).toContain("members/career/stats: request or response validation failed");
+      expect(result.memberWarnings).toContain("members/career/stats: request or response validation failed: unavailable");
       expect((await repo.getEaMemberState()).identities[0]?.trusted.goals).toBe(95);
       expect((await repo.recentTweets()).join(" ")).not.toContain("100 goals");
     });
@@ -297,6 +297,52 @@ describe("member polling and persistence", () => {
       expect((await repo.getCareerStats()).find(p => p.playerId === "123")?.matchesPlayed).toBe(2);
     });
 
+    it(`${name}: repairs only recent missing results and reports old or intentionally suppressed ones`, async () => {
+      const { repo } = await create();
+      const old = match("baseline", "2026-12-14T01:00:00Z");
+      await repo.initializeBaseline({ matches: [old], now: "2026-12-14T02:00:00Z" });
+      const recent = match("missing", "2026-12-14T11:00:00Z");
+      const aged = match("aged", "2026-12-14T03:00:00Z");
+      const suppressed = match("suppressed", "2026-12-14T11:01:00Z");
+      await repo.ingestMatches([recent, aged, suppressed]);
+      await repo.completeMatch({ matchId: recent.id, events: [] });
+      await repo.completeMatch({ matchId: aged.id, events: [] });
+      await repo.completeMatch({ matchId: suppressed.id, events: [
+        { id: "match-result:suppressed", type: "MATCH_WIN", priority: 2, matchId: suppressed.id,
+          data: {}, suppressedReason: "deployment suppression" }
+      ] });
+      const provider = new MemberProvider();
+      provider.matches = [old, recent, aged, suppressed];
+      await new PollMatchesJob(provider, repo, env).run(time);
+      await new PollMatchesJob(provider, repo, env).run(new Date("2026-12-14T12:01:00Z"));
+      expect(await repo.hasEvent("match-result:missing")).toBe(true);
+      expect(await repo.hasEvent("match-result:aged")).toBe(false);
+      const status = await repo.getStatus({ dayStart: "2026-12-14T00:00:00Z", maxPerDay: 50, resultReserve: 15,
+        now: time.toISOString(), maxAgeMinutes: 360 });
+      expect(status.reporting).toMatchObject({ eligible: 3, published: 0, unpublished: expect.arrayContaining([
+        expect.objectContaining({ matchId: "aged", reason: "match announcement is too old" }),
+        expect.objectContaining({ matchId: "suppressed", reason: "deployment suppression" })
+      ]) });
+    });
+
+    it(`${name}: retains the exact six-hour deadline for a result recovered in its final minute`, async () => {
+      const { repo } = await create();
+      const old = match("old", "2026-12-14T10:00:00Z");
+      await repo.initializeBaseline({ matches: [old], now: "2026-12-14T10:30:00Z" });
+      const recent = match("last-minute", "2026-12-14T11:00:30Z");
+      await repo.ingestMatches([recent]);
+      await repo.completeMatch({ matchId: recent.id, events: [] });
+      const provider = new MemberProvider();
+      provider.matches = [old, recent];
+      await new PollMatchesJob(provider, repo, env).run(new Date("2026-12-14T17:00:00Z"));
+      if (repo instanceof MemoryRepository) {
+        expect(repo.queue.find(item => item.eventId === "match-result:last-minute")?.expiresAt).toBe("2026-12-14T17:00:30.000Z");
+      } else {
+        const row = await ctx.db.query<{ expiry: string }>("select bot_iso(expires_at) as expiry from tweet_queue where event_id = $1", ["match-result:last-minute"]);
+        expect(row.rows[0]?.expiry).toBe("2026-12-14T17:00:30.000Z");
+      }
+    });
+
     it(`${name}: queues an unchanged near-threshold club watch only once`, async () => {
       const { repo, reopen } = await create();
       const old = match("old", "2026-12-14T11:00:00Z");
@@ -330,6 +376,62 @@ describe("member polling and persistence", () => {
       expect((await repo.getEaMemberState()).identities[0]?.trusted.goals).toBe(95);
     });
 
+    it(`${name}: retries a competing member commit without resetting trusted statistics`, async () => {
+      const { repo } = await create();
+      const old = match("old", "2026-12-14T11:00:00Z");
+      await repo.initializeBaseline({ matches: [old], now: "2026-12-14T11:30:00Z" });
+      const provider = new MemberProvider();
+      provider.matches = [old];
+      const commit = repo.processEaMemberPoll.bind(repo);
+      let attempts = 0;
+      repo.processEaMemberPoll = async input => {
+        attempts++;
+        if (attempts === 1) {
+          expect((await commit({ ...input, at: new Date(Date.parse(input.at) - 1000).toISOString() })).saved).toBe(true);
+          return { saved: false, stale: true, events: 0, queued: 0 };
+        }
+        return commit(input);
+      };
+      const result = await new PollMatchesJob(provider, repo, env).run(time);
+      expect(attempts).toBe(2);
+      expect(result.memberWarnings).toBeUndefined();
+      expect((await repo.getEaMemberState()).identities[0]?.trusted.goals).toBe(95);
+      expect((await repo.getSyncState()).consecutiveFailures).toBe(0);
+    });
+
+    it(`${name}: does not overwrite a newer member observation when retrying a stale revision`, async () => {
+      const { repo } = await create();
+      const old = match("old", "2026-12-14T11:00:00Z");
+      await repo.initializeBaseline({ matches: [old], now: "2026-12-14T11:30:00Z" });
+      const provider = new MemberProvider();
+      provider.matches = [old];
+      const commit = repo.processEaMemberPoll.bind(repo);
+      let attempts = 0;
+      repo.processEaMemberPoll = async input => {
+        attempts++;
+        const newer = evaluate(await repo.getEaMemberState(), [member(120, "New Ace")], [member(120)]).identities;
+        await commit({ ...input, at: new Date(Date.parse(input.at) + 1000).toISOString(), identities: newer, events: [] });
+        return { saved: false, stale: true, events: 0, queued: 0 };
+      };
+      const result = await new PollMatchesJob(provider, repo, env).run(time);
+      expect(attempts).toBe(1);
+      expect(result.memberWarnings?.join(" ")).toContain("superseded");
+      expect((await repo.getEaMemberState()).identities[0]).toMatchObject({ characterName: "New Ace", trusted: { goals: 120 } });
+    });
+
+    it(`${name}: continues processing matches when member persistence fails`, async () => {
+      const { repo } = await create();
+      const old = match("old", "2026-12-14T11:00:00Z");
+      await repo.initializeBaseline({ matches: [old], now: "2026-12-14T11:30:00Z" });
+      const provider = new MemberProvider();
+      provider.matches = [old, match("new", "2026-12-14T11:59:00Z")];
+      repo.processEaMemberPoll = async () => { throw new Error("member database failure"); };
+      const result = await new PollMatchesJob(provider, repo, env).run(time);
+      expect(result.memberWarnings?.join(" ")).toContain("member database failure");
+      expect(await repo.hasEvent("match-result:new")).toBe(true);
+      expect((await repo.getSyncState()).lastMatchAt).toBe(time.toISOString());
+    });
+
     it(`${name}: suppresses player announcements when no character name is available`, async () => {
       const { repo } = await create();
       const old = match("old", "2026-12-14T11:00:00Z");
@@ -344,6 +446,32 @@ describe("member polling and persistence", () => {
       expect(texts).not.toContain("HAT-TRICK");
     });
   }
+
+  it("repairs a deployed lexicographic revision reader at the 9-to-10 boundary without changing data", async () => {
+    const repo = new SupabaseRepository(ctx.client, club);
+    await repo.ensureClub();
+    const old = match("old", "2026-12-14T11:00:00Z");
+    await repo.initializeBaseline({ matches: [old], now: "2026-12-14T11:30:00Z" });
+    for (let n = 0; n < 10; n++) {
+      const state = await repo.getEaMemberState();
+      const identities = evaluate(state, [member(95 + n)], [member(95 + n)]).identities;
+      expect((await repo.processEaMemberPoll({ at: time.toISOString(), expectedRevision: state.revision,
+        memberStats: [member(95 + n)], careerStats: [member(95 + n)], errors: [], identities, events: [], ttlMinutes: 360 })).saved).toBe(true);
+    }
+    const before = await repo.getEaMemberState();
+    expect(before.revision).toBe("10");
+    await ctx.db.exec(`create or replace function bot_get_ea_member_state(p jsonb) returns jsonb language sql stable as $$
+      select jsonb_build_object('revision', (select max(id::text) from ea_member_polls where club_id = p->>'club_id'),
+        'candidates', '[]'::jsonb, 'identities', '[]'::jsonb) $$`);
+    expect((await repo.getEaMemberState()).revision).toBe("9");
+    await ctx.db.exec(readFileSync(join(process.cwd(), "supabase", "migrations", "20261214040000_reliability_v111.sql"), "utf8"));
+    expect(await repo.getEaMemberState()).toEqual(before);
+    const saved = await repo.processEaMemberPoll({ at: time.toISOString(), expectedRevision: before.revision,
+      memberStats: [member(105)], careerStats: [member(105)], errors: [],
+      identities: evaluate(before, [member(105)], [member(105)]).identities, events: [], ttlMinutes: 360 });
+    expect(saved.saved).toBe(true);
+    expect((await repo.getEaMemberState()).identities[0]?.trusted.goals).toBe(105);
+  });
 
   it("holds only pre-V1.1 queue items for review and leaves new queue items unchanged on migration rerun", async () => {
     const repo = new SupabaseRepository(ctx.client, club);

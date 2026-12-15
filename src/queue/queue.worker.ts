@@ -5,6 +5,7 @@ import { publicCopyProblem, publicPlayerNames } from "../services/ea-members.js"
 
 export interface QueueWorkerOptions {
   maxPerDay: number;
+  resultReserve?: number;
   minSeconds: number;
   timezone?: string;
   maxRetries?: number;
@@ -15,12 +16,24 @@ export interface QueueWorkerOptions {
 
 /** UTC instant of local midnight for `now` in the given IANA timezone. */
 export function startOfDayInTimezone(now: Date, timezone: string): Date {
-  const parts = new Intl.DateTimeFormat("en-US", {
+  const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"
-  }).formatToParts(now);
+  });
+  const localTime = (date: Date) => {
+    const parts = formatter.formatToParts(date);
+    const get = (type: string) => Number(parts.find(p => p.type === type)?.value);
+    return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  };
+  const parts = formatter.formatToParts(now);
   const get = (type: string) => Number(parts.find(p => p.type === type)?.value);
-  const localElapsedMs = ((get("hour") * 60 + get("minute")) * 60 + get("second")) * 1000 + now.getMilliseconds();
-  return new Date(now.getTime() - localElapsedMs);
+  const midnight = Date.UTC(get("year"), get("month") - 1, get("day"));
+  let candidate = midnight - (localTime(now) - Math.floor(now.getTime() / 1000) * 1000);
+  for (let i = 0; i < 4; i++) {
+    const adjustment = midnight - localTime(new Date(candidate));
+    if (adjustment === 0) break;
+    candidate += adjustment;
+  }
+  return new Date(candidate);
 }
 
 const AUTH_PAUSE_MS = 30 * 60_000;
@@ -52,6 +65,7 @@ export class QueueWorker {
       workerId: this.workerId,
       dayStart: startOfDayInTimezone(now, this.options.timezone ?? "UTC").toISOString(),
       maxPerDay: this.options.maxPerDay,
+      resultReserve: this.options.resultReserve ?? 0,
       minSeconds: this.options.minSeconds,
       leaseSeconds: this.options.leaseSeconds ?? 300
     });

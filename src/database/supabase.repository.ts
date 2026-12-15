@@ -102,6 +102,10 @@ export class SupabaseRepository implements BotRepository {
     return (await this.call<Json[]>("bot_list_pending_matches")).map(deserializeMatch);
   }
 
+  async listUnreportedMatches(since: string, through: string): Promise<Match[]> {
+    return (await this.call<Json[]>("bot_list_unreported_matches", { since, through })).map(deserializeMatch);
+  }
+
   async getMatches(limit = 200): Promise<Match[]> {
     return (await this.call<Json[]>("bot_get_matches", { limit })).map(deserializeMatch);
   }
@@ -141,7 +145,8 @@ export class SupabaseRepository implements BotRepository {
       day_start: options.dayStart,
       max_per_day: options.maxPerDay,
       min_seconds: options.minSeconds,
-      lease_seconds: options.leaseSeconds
+      lease_seconds: options.leaseSeconds,
+      result_reserve: options.resultReserve ?? 0
     });
     return {
       item: data.item ? (data.item as unknown as QueueItem) : undefined,
@@ -267,8 +272,11 @@ export class SupabaseRepository implements BotRepository {
     return (await this.call<Json[]>("bot_get_matches_between", { start, end })).map(deserializeMatch);
   }
 
-  async getStatus() {
-    return this.call<Json>("bot_status");
+  async getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }) {
+    return this.call<Json>("bot_status", options ? {
+      day_start: options.dayStart, max_per_day: options.maxPerDay, result_reserve: options.resultReserve,
+      now: options.now, max_age_minutes: options.maxAgeMinutes, publishing_enabled: options.publishingEnabled
+    } : {});
   }
 
   async acquireWorkerLockOrThrow(name: string, holder: string, ttlSeconds: number) {

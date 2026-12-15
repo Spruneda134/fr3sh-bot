@@ -190,6 +190,17 @@ describe("EaProvider request construction", () => {
     await expect(new EaProvider(options).getRecentMatches()).rejects.toThrow(/conflicting competition/);
   });
 
+  it("deduplicates identical match IDs but rejects conflicting scores and invalid scores", async () => {
+    let rows = [matchPayload("same", "5", "3"), matchPayload("same", "5", "3")];
+    vi.stubGlobal("fetch", vi.fn(async (url: URL) => json(url.searchParams.get("matchType") === "leagueMatch" ? rows : [])));
+    const provider = new EaProvider(options);
+    expect(await provider.getRecentMatches()).toHaveLength(1);
+    rows = [matchPayload("same", "5", "3"), matchPayload("same", "4", "3")];
+    await expect(provider.getRecentMatches()).rejects.toThrow(/conflicting details/);
+    rows = [matchPayload("bad", "-1", "3")];
+    await expect(provider.getRecentMatches()).rejects.toThrow(/invalid match/);
+  });
+
   it("fails the poll rather than treating malformed match data as complete history", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => json({ error: "unavailable" })));
     await expect(new EaProvider(options).getRecentMatches()).rejects.toThrow(/not a match list/);

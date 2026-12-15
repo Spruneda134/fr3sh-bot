@@ -254,6 +254,10 @@ export class EaProvider implements ClubsProvider {
         if (existing && existing.competitionType !== match.competitionType) {
           throw new Error(`EA returned match ${match.id} for conflicting competition types.`);
         }
+        if (existing && (existing.completedAt !== match.completedAt || existing.clubScore !== match.clubScore
+          || existing.opponentScore !== match.opponentScore || existing.opponentId !== match.opponentId)) {
+          throw new Error(`EA returned conflicting details for match ${match.id}.`);
+        }
         matches.set(match.id, match);
       }
     }
@@ -298,7 +302,10 @@ export class EaProvider implements ClubsProvider {
     const clubScore = num(own?.goals);
     const opponentScore = num(own?.goalsAgainst);
     const timestamp = num(raw.timestamp);
-    if (!own || clubScore === undefined || opponentScore === undefined || timestamp === undefined || raw.matchId === undefined) return null;
+    if (!own || clubScore === undefined || opponentScore === undefined || timestamp === undefined || raw.matchId === undefined
+      || !String(raw.matchId).trim() || !Number.isSafeInteger(clubScore) || clubScore < 0
+      || !Number.isSafeInteger(opponentScore) || opponentScore < 0
+      || !Number.isFinite(new Date(timestamp * 1000).getTime())) return null;
     const details = opponent?.details as Record<string, unknown> | undefined;
     const resultCode = String(own.result ?? "");
     // Friendlies zero out result codes, so the score decides. 10 = loss by DNF.

@@ -66,6 +66,7 @@ const schema = z.object({
   PEAK_HOURS_END: z.string().regex(/^\d{2}:\d{2}$/).default("01:00"),
   ACTIVE_SESSION_TIMEOUT_MINUTES: z.coerce.number().positive().default(60),
   MAX_TWEETS_PER_DAY: z.coerce.number().positive().default(25),
+  MATCH_RESULT_DAILY_RESERVE: z.coerce.number().int().nonnegative().default(15),
   MIN_SECONDS_BETWEEN_TWEETS: z.coerce.number().nonnegative().default(60),
   QUEUE_CHECK_INTERVAL_SECONDS: z.coerce.number().positive().default(15),
   MAX_PUBLISH_RETRIES: z.coerce.number().nonnegative().default(3),

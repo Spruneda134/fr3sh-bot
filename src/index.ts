@@ -53,6 +53,7 @@ async function main() {
   });
   const queueWorker = new QueueWorker(repository, publisher, {
     maxPerDay: env.MAX_TWEETS_PER_DAY,
+    resultReserve: env.MATCH_RESULT_DAILY_RESERVE,
     minSeconds: env.MIN_SECONDS_BETWEEN_TWEETS,
     timezone: env.TIMEZONE,
     maxRetries: env.MAX_PUBLISH_RETRIES,
@@ -64,6 +65,12 @@ async function main() {
   let pollTimer: NodeJS.Timeout | undefined;
   let queueTimer: NodeJS.Timeout | undefined;
   const heartbeat: { timer?: NodeJS.Timeout } = {};
+  const inFlight = new Set<Promise<unknown>>();
+  const track = <T>(task: Promise<T>): Promise<T> => {
+    inFlight.add(task);
+    void task.then(() => inFlight.delete(task), () => inFlight.delete(task));
+    return task;
+  };
   const LOCK_NAME = "fr3sh-bot-worker";
   const LOCK_TTL_SECONDS = 120;
 
@@ -72,7 +79,7 @@ async function main() {
     const intervalMinutes = pollJob.getInterval();
     pollTimer = setTimeout(async () => {
       try {
-        const result = await pollJob.run();
+        const result = await track(pollJob.run());
         logger.info({ ...result, mode: pollJob.currentMode, intervalMinutes: pollJob.getInterval() }, "Match polling completed");
       } catch (error) {
         logger.error({ err: error }, "Match polling failed");
@@ -85,7 +92,7 @@ async function main() {
     if (stopping) return;
     queueTimer = setTimeout(async () => {
       try {
-        const item = await queueWorker.processOne();
+        const item = await track(queueWorker.processOne());
         if (item) logger.info({ queueId: item.id, status: item.status }, "Publishing queue processed");
       } catch (error) {
         logger.error({ err: error }, "Publishing queue failed");
@@ -100,7 +107,8 @@ async function main() {
     if (pollTimer) clearTimeout(pollTimer);
     if (queueTimer) clearTimeout(queueTimer);
     if (heartbeat.timer) clearInterval(heartbeat.timer);
-    repository.releaseLock(LOCK_NAME, workerId)
+    Promise.allSettled([...inFlight])
+      .then(() => repository.releaseLock(LOCK_NAME, workerId))
       .catch(error => logger.error({ err: error }, "Failed to release worker lock"))
       .finally(() => logger.info({ signal }, "Fr3sh FC bot shutting down"));
   };
@@ -112,9 +120,14 @@ async function main() {
   try {
     await repository.ping();
     await repository.ensureClub();
+    if (stopping) return;
     if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
       logger.error("Another worker holds the lock; refusing to start a second worker.");
       process.exitCode = 1;
+      return;
+    }
+    if (stopping) {
+      await repository.releaseLock(LOCK_NAME, workerId);
       return;
     }
     if (!(await repository.getState())?.baselineEstablishedAt) {
@@ -123,21 +136,30 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    if (stopping) {
+      await repository.releaseLock(LOCK_NAME, workerId);
+      return;
+    }
   } catch (error) {
     logger.error({ err: error }, "Persistent storage is unavailable; refusing to start without it");
     process.exitCode = 1;
     return;
   }
-  heartbeat.timer = setInterval(async () => {
-    try {
-      if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
-        logger.error("Worker lock lost; stopping to avoid overlapping workers.");
+  heartbeat.timer = setInterval(() => {
+    if (stopping) return;
+    void track((async () => {
+      try {
+        if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
+          logger.error("Worker lock lost; stopping to avoid overlapping workers.");
+          process.exitCode = 1;
+          shutdown("LOCK_LOST");
+        }
+      } catch (error) {
+        logger.error({ err: error }, "Worker lock heartbeat failed");
         process.exitCode = 1;
-        shutdown("LOCK_LOST");
+        shutdown("LOCK_HEARTBEAT_FAILED");
       }
-    } catch (error) {
-      logger.error({ err: error }, "Worker lock heartbeat failed");
-    }
+    })());
   }, 30_000);
 
   logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: env.BOT_ENABLED }, "Fr3sh FC bot started");
@@ -148,8 +170,9 @@ async function main() {
     logger.error({ err: error }, "Data provider check failed");
   }
 
+  if (stopping) return;
   try {
-    const initial = await pollJob.run();
+    const initial = await track(pollJob.run());
     logger.info({ ...initial, mode: pollJob.currentMode, intervalMinutes: pollJob.getInterval() }, "Initial polling cycle completed");
   } catch (error) {
     logger.error({ err: error }, "Initial polling cycle failed");

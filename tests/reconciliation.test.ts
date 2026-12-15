@@ -147,6 +147,14 @@ describe("reconciliation comparisons", () => {
     expect(synchronizationHealth(state, clock(0), 0).cumulativeHealth).toBe("offline");
   });
 
+  it("reports healthy match and club polling separately from stale player synchronization", () => {
+    const state = { ...empty(), lastMatchAt: stamp(180), lastClubAt: stamp(180), lastMemberAt: stamp(1),
+      consecutiveFailures: 32, memberUnavailable: true, warnings: ["member revision mismatch"] };
+    const health = synchronizationHealth(state, clock(180), 27);
+    expect(health).toMatchObject({ matchHealth: "healthy", clubHealth: "healthy", playerHealth: "offline",
+      archiveCoverageHealth: "pending verification", failureReasons: { player: ["member revision mismatch"] } });
+  });
+
   it("breaks match history at pending and confirmed gaps", () => {
     const matches = [match("before", 1), match("edge", 10), match("after", 15)];
     const gap = { id: "g", startAt: stamp(2), endAt: stamp(10), status: "pending" as const };

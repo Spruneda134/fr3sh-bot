@@ -14,6 +14,7 @@ import { AiGenerator } from "../src/generation/ai.generator.js";
 import type { DetectedEvent } from "../src/types/index.js";
 import { calculateSeasonTotals, parseSeasonCalendar } from "../src/services/season-calendar.js";
 import { comparableClubDeltas, comparablePlayerDeltas, synchronizationHealth } from "../src/services/reconciliation.js";
+import { startOfDayInTimezone } from "../src/queue/queue.worker.js";
 
 const command = process.argv[2] ?? "once";
 
@@ -45,7 +46,9 @@ async function main() {
     const matches = seasons.length > 0 ? await repository.getMatches(1001) : [];
     const now = new Date();
     const state = await repository.getSyncState();
-    const status = await repository.getStatus();
+    const status = await repository.getStatus({ dayStart: startOfDayInTimezone(now, env.TIMEZONE).toISOString(),
+      maxPerDay: env.MAX_TWEETS_PER_DAY, resultReserve: env.MATCH_RESULT_DAILY_RESERVE,
+      now: now.toISOString(), maxAgeMinutes: env.MAX_TWEET_AGE_MINUTES, publishingEnabled: env.BOT_ENABLED && !env.DRY_RUN });
     const counts = status.matches && typeof status.matches === "object" ? Object.values(status.matches) : [];
     const archived = counts.reduce<number>((sum, count) => sum + (typeof count === "number" ? count : 0), 0);
     const fullAge = state.lastFullAt ? now.getTime() - Date.parse(state.lastFullAt) : Infinity;

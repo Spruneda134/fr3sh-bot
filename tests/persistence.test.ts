@@ -283,6 +283,35 @@ describe("tweet queue", () => {
     expect((await restarted.claimTweet(claimOptions())).item?.text).toBe("two");
   });
 
+  for (const kind of ["memory", "supabase"] as const) {
+    it(`${kind}: prioritizes results and reserves capacity without exceeding the daily limit`, async () => {
+      const store: BotRepository = kind === "memory" ? new MemoryRepository() : repo;
+      await store.initializeBaseline({ matches: [], now: iso(-120) });
+      await store.enqueueEvent({ ...event("optional"), priority: 1 }, "optional");
+      await store.enqueueEvent({ ...event("match-result:one"), priority: 2 }, "result");
+      const opts = claimOptions({ maxPerDay: 3, resultReserve: 1 });
+      const first = await store.claimTweet(opts);
+      expect(first.item?.eventId).toBe("match-result:one");
+      await store.markPublishStarted(first.item!.id, "w1");
+      await store.completeTweet(first.item!.id, "w1", "result-one");
+      const second = await store.claimTweet(opts);
+      expect(second.item?.eventId).toBe("optional");
+      await store.markPublishStarted(second.item!.id, "w1");
+      await store.completeTweet(second.item!.id, "w1", "optional-one");
+      await store.enqueueEvent(event("optional-two"), "optional two");
+      expect((await store.claimTweet(opts)).blocked).toBe("result_reserve");
+      await store.enqueueEvent(event("match-result:two"), "second result");
+      const last = await store.claimTweet(opts);
+      expect(last.item?.eventId).toBe("match-result:two");
+      await store.markPublishStarted(last.item!.id, "w1");
+      await store.completeTweet(last.item!.id, "w1", "result-two");
+      expect((await store.claimTweet(opts)).blocked).toBe("daily_limit");
+      const status = await store.getStatus({ dayStart: opts.dayStart, maxPerDay: 3, resultReserve: 1,
+        now: new Date().toISOString(), maxAgeMinutes: 360 });
+      expect(status.publicationCapacity).toMatchObject({ publishedToday: 3, remaining: 0, resultReserve: 1 });
+    });
+  }
+
   it("skips tweets that expired before publication", async () => {
     await queueTweets("stale");
     await ctx.db.exec("update tweet_queue set expires_at = now() - interval '1 minute'");
@@ -407,6 +436,8 @@ describe("queue worker crash safety", () => {
   it("computes the start of the local day in the configured timezone", () => {
     const start = startOfDayInTimezone(new Date("2027-01-15T03:30:00Z"), "America/Chicago");
     expect(start.toISOString()).toBe("2027-01-14T06:00:00.000Z");
+    expect(startOfDayInTimezone(new Date("2026-03-08T10:00:00Z"), "America/Chicago").toISOString()).toBe("2026-03-08T06:00:00.000Z");
+    expect(startOfDayInTimezone(new Date("2026-11-01T10:00:00Z"), "America/Chicago").toISOString()).toBe("2026-11-01T05:00:00.000Z");
   });
 });
 
