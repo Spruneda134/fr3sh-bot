@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Match } from "../types/index.js";
 import { GraphicsService, matchResultGraphicEvent } from "../graphics/graphics.service.js";
+import { normalizeDivision, type TransitionDirection } from "../divisions/divisions.js";
+import { renderDivisionMovementGraphic } from "../graphics/templates/division-movement.js";
 
 const OUTPUT_DIRECTORY = fileURLToPath(new URL("../../output/graphics/", import.meta.url));
 
@@ -78,6 +80,42 @@ export async function writeGraphicsPreviews(input: {
     const filename = `${filenamePart(match.id)}-${filenamePart(match.opponentName)}-${match.clubScore}-${match.opponentScore}.png`;
     const outputPath = path.join(OUTPUT_DIRECTORY, filename);
     await writeFile(outputPath, graphic.image);
+    paths.push(outputPath);
+  }
+  return paths;
+}
+
+export interface DivisionPreviewFixture {
+  direction: TransitionDirection;
+  /** Raw EA identifiers. */
+  previous: number;
+  next: number;
+}
+
+/** Visual fixtures only; these are not historical Fr3sh FC events. */
+export function divisionPreviewFixtures(): DivisionPreviewFixture[] {
+  return [
+    ...[6, 5, 4, 3, 2].map(previous => ({ direction: "promotion" as const, previous, next: previous - 1 })),
+    ...[1, 2, 3, 4, 5].map(previous => ({ direction: "relegation" as const, previous, next: previous + 1 }))
+  ];
+}
+
+export function divisionPreviewFilename(fixture: DivisionPreviewFixture): string {
+  const previous = normalizeDivision(fixture.previous);
+  const next = normalizeDivision(fixture.next);
+  if (!previous || !next) throw new Error("Division preview fixture uses an unsupported division.");
+  const part = (key: string) => key === "elite" ? "elite" : key.replace("division", "division-");
+  const target = next.key === "elite" || previous.key === "elite" ? part(next.key) : next.key.replace("division", "");
+  return `fixture-${fixture.direction}-${part(previous.key)}-to-${target}.png`;
+}
+
+export async function writeDivisionPreviews(): Promise<string[]> {
+  await mkdir(OUTPUT_DIRECTORY, { recursive: true });
+  const paths: string[] = [];
+  for (const fixture of divisionPreviewFixtures()) {
+    const image = await renderDivisionMovementGraphic({ direction: fixture.direction, previous: fixture.previous, next: fixture.next });
+    const outputPath = path.join(OUTPUT_DIRECTORY, divisionPreviewFilename(fixture));
+    await writeFile(outputPath, image);
     paths.push(outputPath);
   }
   return paths;

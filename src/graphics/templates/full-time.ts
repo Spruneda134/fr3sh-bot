@@ -61,7 +61,7 @@ function createFont(buffer: Buffer): Font {
   return parsed;
 }
 
-function loadFonts(): Promise<LoadedFonts> {
+export function loadFonts(): Promise<LoadedFonts> {
   if (!fontsPromise) {
     fontsPromise = Promise.all([
       readFile(FULL_TIME_TEMPLATE_CONFIG.assets.oswaldFont),
@@ -120,7 +120,7 @@ function fontSupportsText(font: Font, text: string): boolean {
   return [...text].every(character => font.hasGlyphForCodePoint(character.codePointAt(0)!));
 }
 
-function selectFont(text: string, preferred: Font, fallback: Font): Font {
+export function selectFont(text: string, preferred: Font, fallback: Font): Font {
   if (fontSupportsText(preferred, text)) return preferred;
   if (fontSupportsText(fallback, text)) return fallback;
   const missing = [...text].find(character =>
@@ -130,7 +130,7 @@ function selectFont(text: string, preferred: Font, fallback: Font): Font {
   throw new Error(`No bundled graphic font supports U+${codePoint?.toString(16).toUpperCase() ?? "UNKNOWN"}.`);
 }
 
-function textWidth(text: string, fontSize: number, font: Font, letterSpacing = 0): number {
+export function textWidth(text: string, fontSize: number, font: Font, letterSpacing = 0): number {
   const run = font.layout(text);
   return run.advanceWidth * fontSize / font.unitsPerEm + Math.max(0, run.glyphs.length - 1) * letterSpacing;
 }
@@ -194,7 +194,7 @@ function fitScoreFontSize(clubScore: number, opponentScore: number, font: Font):
   throw new Error("Graphic score cannot fit within the score layout.");
 }
 
-function svgTextPath(input: {
+export function svgTextPath(input: {
   text: string;
   centerX: number;
   baselineY: number;
@@ -250,7 +250,7 @@ export interface FullTimeContentLayout {
 }
 
 // Rendered ink bounds from glyph outlines, including the stroke, for a text run centered on centerX.
-function inkBounds(text: string, centerX: number, baselineY: number, fontSize: number, font: Font,
+export function inkBounds(text: string, centerX: number, baselineY: number, fontSize: number, font: Font,
   strokeWidth: number, letterSpacing = 0): InkBox {
   const scale = fontSize / font.unitsPerEm;
   const run = font.layout(text);

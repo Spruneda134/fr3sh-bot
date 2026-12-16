@@ -1,5 +1,6 @@
 import type { EaProvider, ClubVerification } from "../providers/ea.provider.js";
 import type { ClubSnapshot, Match, PlayerMatchStats } from "../types/index.js";
+import { divisionName } from "../divisions/divisions.js";
 
 export interface InspectReport {
   platform: string;
@@ -106,7 +107,8 @@ export function renderInspectReport(report: InspectReport): string {
   out.push(verification?.verified
     ? `Status:    VERIFIED as "${report.expectedClubName}"`
     : `Status:    NOT VERIFIED${verification?.reason ? ` — ${verification.reason}` : report.errors.identity ? ` — ${report.errors.identity}` : ""}`);
-  out.push(`Division:  current ${show(report.currentDivision)}, best ${show(report.club?.highestDivision)}   Season: ${MISSING} (not exposed by the API)`);
+  const label = (raw: number | undefined) => raw === undefined ? MISSING : `${divisionName(raw) ?? "unrecognised"} (raw EA ${raw})`;
+  out.push(`Division:  current ${label(report.currentDivision)}, best ${label(report.club?.highestDivision)}   Season: ${MISSING} (not exposed by the API)`);
   if (report.errors.division) out.push(`Division lookup failed: ${report.errors.division}`);
 
   heading("OVERALL STATISTICS (clubs/overallStats)");

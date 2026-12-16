@@ -17,3 +17,14 @@ export interface GraphicTemplate {
   readonly eventTypes: readonly string[];
   render(match: Match, options: FullTimeGraphicRenderOptions): Promise<Buffer>;
 }
+
+export interface DivisionMovementGraphicInput {
+  direction: "promotion" | "relegation";
+  /** Raw EA identifiers or already-normalized divisions. */
+  previous: unknown;
+  next: unknown;
+}
+
+export interface DivisionMovementRenderOptions {
+  assets?: Partial<GraphicAssetPaths> & { divisions?: string };
+}

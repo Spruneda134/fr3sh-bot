@@ -1,5 +1,6 @@
 import { CLUB_PLAYER_RECORD_PERSONAL_KEY, MILESTONE_LABELS, PLAYER_MILESTONE_LABELS, RECORD_KEYS, type AchievementClaim, type AchievementKind } from "../events/achievement-types.js";
 import type { Match } from "../types/index.js";
+import { divisionName, verifiedTransition, visibleDivisionNumber as divisionNumber } from "../divisions/divisions.js";
 
 const KINDS: AchievementKind[] = ["promotion", "relegation", "best_division", "club_milestone", "player_milestone", "milestone_watch", "record", "personal_best", "club_player_record"];
 
@@ -52,6 +53,7 @@ export function parseClaims(data: Record<string, unknown>): AchievementClaim[] |
     if (raw.scope !== "ea_reported" && raw.scope !== "bot_tracked") return null;
     if (typeof raw.metric !== "string" || typeof raw.value !== "number" || !Number.isFinite(raw.value)) return null;
     if (!optionalNumber(raw.previous) || !optionalNumber(raw.delta) || !optionalNumber(raw.threshold) || !optionalNumber(raw.division)) return null;
+    if (raw.divisionTransition !== undefined && (raw.kind !== (raw.divisionTransition as { direction?: unknown } | null)?.direction || !verifiedTransition(raw.divisionTransition))) return null;
     // Locally tracked statistics may never be presented as EA-reported totals, or the reverse.
     const tracked = TRACKED_KINDS.includes(raw.kind as AchievementKind);
     if (tracked && raw.scope !== "bot_tracked") return null;
@@ -65,25 +67,44 @@ export function parseClaims(data: Record<string, unknown>): AchievementClaim[] |
 
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
+/** Describes the verified move, or the destination alone; never prints a raw EA identifier or an unverified move. */
+function movement(claim: AchievementClaim, add: (...values: Array<number | undefined>) => void): string {
+  const verified = claim.divisionTransition ? verifiedTransition(claim.divisionTransition) : undefined;
+  if (verified) {
+    add(divisionNumber(verified.previous.rawValue), divisionNumber(verified.next.rawValue));
+    return ` Moved from ${verified.previous.name} to ${verified.next.name}.`;
+  }
+  const name = divisionName(claim.division);
+  if (name === undefined) return "";
+  add(divisionNumber(claim.division));
+  return ` Now in ${name}.`;
+}
+
+function bestDivisionStatement(club: string, claim: AchievementClaim): string {
+  const now = divisionName(claim.value);
+  if (now === undefined) return `${club} reached a new highest division.`;
+  const before = divisionName(claim.previous);
+  return `Highest division reached by ${club} is now ${now}${before ? `, previously ${before}` : ""}.`;
+}
 function describe(claim: AchievementClaim, club: string): { statement: string; numbers: number[] } {
   const numbers: number[] = [];
   const add = (...values: Array<number | undefined>) => values.forEach(v => { if (v !== undefined) numbers.push(v); });
   switch (claim.kind) {
     case "promotion": {
-      add(claim.value, claim.previous, claim.delta, claim.division);
+      add(claim.value, claim.previous, claim.delta);
       const gained = claim.delta && claim.delta > 1 ? `${claim.delta} promotions confirmed` : "Promotion confirmed";
-      const division = claim.division !== undefined ? ` Now in Division ${claim.division}.` : "";
+      const division = movement(claim, add);
       return { statement: `${gained} for ${club}. EA lists ${plural(claim.value, "promotion")} in total.${division}`, numbers };
     }
     case "relegation": {
-      add(claim.value, claim.previous, claim.delta, claim.division);
+      add(claim.value, claim.previous, claim.delta);
       const lost = claim.delta && claim.delta > 1 ? `${claim.delta} relegations confirmed` : "Relegation confirmed";
-      const division = claim.division !== undefined ? ` Now in Division ${claim.division}.` : "";
+      const division = movement(claim, add);
       return { statement: `${lost} for ${club}. EA lists ${plural(claim.value, "relegation")} in total.${division}`, numbers };
     }
     case "best_division":
-      add(claim.value, claim.previous);
-      return { statement: `Highest division reached by ${club} is now Division ${claim.value}${claim.previous !== undefined ? `, previously Division ${claim.previous}` : ""}.`, numbers };
+      add(divisionNumber(claim.value), divisionNumber(claim.previous));
+      return { statement: bestDivisionStatement(club, claim), numbers };
     case "club_milestone":
       add(claim.threshold);
       return { statement: `${club} reached ${claim.threshold} ${MILESTONE_LABELS[claim.metric] ?? claim.metric} (EA-reported club total).`, numbers };

@@ -1,9 +1,15 @@
-import { graphicPreviewFixtures, writeGraphicsPreviews } from "../src/diagnostics/preview-graphics.js";
+import { graphicPreviewFixtures, writeDivisionPreviews, writeGraphicsPreviews } from "../src/diagnostics/preview-graphics.js";
 import { EaProvider } from "../src/providers/ea.provider.js";
 import { JsonProvider } from "../src/providers/json.provider.js";
 import { MockProvider } from "../src/providers/mock.provider.js";
 
 async function main(): Promise<void> {
+  if (process.argv.includes("--divisions")) {
+    const paths = await writeDivisionPreviews();
+    console.log(`Generated ${paths.length} division graphics preview(s):`);
+    for (const outputPath of paths) console.log(outputPath);
+    return;
+  }
   const live = process.argv.includes("--live");
   let clubName = "Fr3sh FC";
   let postFriendlyMatches = false;

@@ -231,6 +231,32 @@ Live preview only reads the provider; it does not start the worker, access the r
 
 The `GRAPHICS_ENABLED`, `MATCH_RESULT_GRAPHICS_ENABLED`, and `GRAPHICS_FALLBACK_TO_TEXT` settings default to `false`, `true`, and `true`.
 
+### Promotion and relegation graphics
+
+`CLUB_PROMOTION` and `CLUB_RELEGATION` announcements can carry a graphic of the verified division move. Factual accuracy takes priority over availability: a graphic is made only for exactly one verified, ordinary, adjacent promotion or relegation. Everything else keeps its existing text-only announcement, even with `GRAPHICS_FALLBACK_TO_TEXT=false`, because an unverified transition is "not applicable", not a rendering failure.
+
+**Division names.** EA's identifiers are offset from the in-game names: raw `1` is the Elite Division, `2` is Division 1, `3` Division 2, `4` Division 3, `5` Division 4 and `6` Division 5 (matching EA's `divisioncrest1`–`divisioncrest6` badges; sources: [fc27-clubs-api](https://github.com/1erkandogan/fc27-clubs-api/blob/main/docs/endpoints.md), [assets](https://1erkandogan.github.io/fc27-clubs-api/assets/)). Raw `7` and any other value are unknown: no name, badge or graphic is produced and no Division 6/7 is invented. Snapshots keep raw values; `src/divisions/divisions.ts` is the only place that converts them, and normalizing an already-normalized division is a no-op. Earlier versions printed raw values as division names ("Division 5" for raw 5, which is Division 4); announcements, fact sheets, validation numbers and `bot:inspect-club` now use the normalized names.
+
+**Verified transition.** Detection still comes only from the promotion/relegation counters. When an event is detected, a `divisionTransition` (raw previous and new division, counter before/after, source `observed` or `inferred_adjacent`, timestamps) is stored inside the claim in the event data, so no migration is needed and a delayed post always shows the move as it was at detection time. It is stored only when all of these hold:
+
+- the counter rose by exactly one and the opposite counter did not rise;
+- the previous snapshot is consistent and the destination is a supported division;
+- the move is one step (promotion lowers the raw value by one, relegation raises it by one);
+- the previous division was observed in the preceding snapshot, or, if it was never recorded, the single adjacent step is inferred and no older snapshot contradicts it;
+- there was no coverage gap, recent failure, recovery or unreconciled match gap since the previous snapshot, and no verified `SEASON_CALENDAR` boundary lies between them.
+
+Several promotions or relegations discovered after an outage, both counters moving, a division change without a counter change (including a season reset such as Elite to Division 5), unknown values such as raw `7`, and events stored before this feature all stay text-only. EA does not expose the season, so without a `SEASON_CALENDAR` a reset is recognised only structurally (a non-adjacent change, or no counter change).
+
+**Flags.** `PROMOTION_GRAPHICS_ENABLED` and `RELEGATION_GRAPHICS_ENABLED` both default to `false` and are independent. They also require `GRAPHICS_ENABLED=true`, a live (non-dry-run) bot and the `media` scope. Match-result graphics are unaffected.
+
+**Previews.** Ten deterministic fixtures (five promotions, five relegations; visual tests only, not real events) are written to `output/graphics`, whatever the flags say, with no network access, queue or database use:
+
+```
+npm run bot:preview-graphics -- --divisions
+```
+
+**Production activation.** Deploy (the image copies `src/assets/graphics/divisions`), review the previews, then set `PROMOTION_GRAPHICS_ENABLED=true` and/or `RELEGATION_GRAPHICS_ENABLED=true` with `GRAPHICS_ENABLED=true`. No migration is needed and old events are never requeued. To turn it off, set the flags to `false`.
+
 ### Publishing graphics to X
 
 When `GRAPHICS_ENABLED=true` and `MATCH_RESULT_GRAPHICS_ENABLED=true`, queued `MATCH_WIN`, `MATCH_DRAW` and `MATCH_LOSS` announcements are published as one post: the existing caption with the full-time PNG attached. All other announcement types stay text-only. Nothing is rendered or uploaded in dry-run, when `BOT_ENABLED=false`, or when graphics are disabled.
@@ -265,7 +291,7 @@ Official references: [media upload](https://docs.x.com/x-api/media/upload-media)
 - `npm run bot:seed` - load recent matches into isolated memory without events
 - `npm run bot:init-baseline` - dry-run plan for the historical baseline (`-- --confirm` writes it to Supabase)
 - `npm run bot:check-api` - verify Supabase, X OAuth, and FC data-provider integrations
-- `npm run bot:preview-graphics` - read-only fixture graphics; add `-- --live` to preview up to five provider matches
+- `npm run bot:preview-graphics` - read-only fixture graphics; add `-- --live` to preview up to five provider matches, or `-- --divisions` for the ten promotion/relegation fixtures
 - `npm run bot:status` - read-only persisted state and queue/match counts from Supabase
 - `npm run bot:simulate` - generate a fixture event preview
 - `npm run bot:auth` - authorize the X account once using local OAuth 2.0 PKCE

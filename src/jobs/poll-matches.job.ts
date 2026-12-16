@@ -17,6 +17,7 @@ import { characterOverrides, evaluateMembers, publicCopyProblem, publicMatches, 
 import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
 import { SessionsService } from "../services/sessions.service.js";
 import { determineMode, getPollingInterval } from "../scheduler/adaptive-scheduler.js";
+import { parseSeasonCalendar } from "../services/season-calendar.js";
 import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, intersectsGap, possibleGap, reconcileClub } from "../services/reconciliation.js";
 import { debutConfirmations, eligibleDebut, makeDebutEvent } from "../services/player-debut.js";
 import { validateTweet } from "../generation/template.generator.js";
@@ -144,7 +145,9 @@ export class PollMatchesJob {
       let snapshotError: string | undefined;
       let clubResult: Awaited<ReturnType<PollMatchesJob["processClubSnapshot"]>> | undefined;
       try {
-        clubResult = await this.processClubSnapshot(achievements, generator, division, memberState, names, now);
+        const outage = state.consecutiveFailures > 0 || syncBefore.consecutiveFailures > 0 || Boolean(syncBefore.matchError)
+          || Boolean(possibleGap({ state: syncBefore, activationAt: state.activationAt, now: now.toISOString(), retrieved, previouslyArchived }));
+        clubResult = await this.processClubSnapshot(achievements, generator, division, memberState, names, now, { outage, gaps: syncBefore.gaps });
         eventCount += clubResult.events;
         queuedCount += clubResult.queued;
       } catch (error) {
@@ -473,12 +476,17 @@ export class PollMatchesJob {
    * Compares the latest EA club statistics with the persisted history and stores the snapshot together with any
    * resulting events in one transaction. The first snapshot is a baseline and announces nothing.
    */
-  private async processClubSnapshot(config: AchievementConfig, generator: AiGenerator, division: number | undefined, memberState: EaMemberState, names: Map<string, string>, now: Date) {
+  private async processClubSnapshot(config: AchievementConfig, generator: AiGenerator, division: number | undefined, memberState: EaMemberState, names: Map<string, string>, now: Date, health: { outage: boolean; gaps: CoverageGap[] }) {
     let latest = await this.provider.getClub();
     const currentDivision = division ?? (config.enabled ? await this.currentDivision() : undefined);
     if (currentDivision !== undefined) latest = { ...latest, division: currentDivision };
     const history: StoredSnapshot[] = await this.repository.getSnapshots(5);
-    const evaluation = evaluateSnapshot({ history, latest, config, clubName: this.env.CLUB_NAME });
+    const sinceIso = history[0]?.at;
+    const seasonBoundary = sinceIso !== undefined && parseSeasonCalendar(this.env.SEASON_CALENDAR).some(season =>
+      [season.start, season.end].some(edge => Date.parse(edge) > Date.parse(sinceIso) && Date.parse(edge) <= now.getTime()));
+    const outage = health.outage || (sinceIso !== undefined && intersectsGap(sinceIso, now.toISOString(), health.gaps));
+    const evaluation = evaluateSnapshot({ history, latest, config, clubName: this.env.CLUB_NAME,
+      transitionContext: { outage, seasonBoundary, now: now.toISOString() } });
     if (!config.enabled) evaluation.events = [];
     if (config.enabled && this.env.MILESTONE_WATCH_ENABLED) {
       const watches = clubMilestoneWatches({

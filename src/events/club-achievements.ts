@@ -2,6 +2,7 @@ import type { AchievementConfig } from "../config/achievements.js";
 import type { StoredSnapshot } from "../database/repository.js";
 import type { ClubSnapshot, DetectedEvent } from "../types/index.js";
 import type { AchievementClaim } from "./achievement-types.js";
+import { isAdjacentTransition, normalizeDivision, type DivisionTransition } from "../divisions/divisions.js";
 
 type CounterField = "promotions" | "relegations" | "gamesPlayed" | "wins" | "goalsFor" | "cleanSheets";
 type TrackedField = CounterField | "highestDivision";
@@ -45,13 +46,23 @@ export function crossedThreshold(previous: number, current: number, thresholds: 
  * ever derived from the counters, never from a division change, and are never tied to a specific match.
  * Decreasing counters and contradictory totals produce no announcement and are flagged instead.
  */
+export interface TransitionContext {
+  /** A coverage gap, recent failure or recovery makes it impossible to prove only one step happened. */
+  outage?: boolean;
+  /** A verified season boundary lies between the previous snapshot and now. */
+  seasonBoundary?: boolean;
+  now?: string;
+}
+
 export function evaluateSnapshot(input: {
   history: StoredSnapshot[];
   latest: ClubSnapshot;
   config: AchievementConfig;
   clubName: string;
+  transitionContext?: TransitionContext;
 }): SnapshotEvaluation {
   const { history, latest, config, clubName } = input;
+  const context = input.transitionContext ?? {};
   const result: SnapshotEvaluation = { events: [], anomalies: [], baseline: history.length === 0, notes: [] };
   if (history.length === 0) return result;
 
@@ -122,6 +133,33 @@ export function evaluateSnapshot(input: {
     return division;
   };
 
+  const transitionFor = (direction: "promotion" | "relegation"): DivisionTransition | undefined => {
+    const counter = direction === "promotion" ? "promotions" : "relegations";
+    const opposite = direction === "promotion" ? "relegations" : "promotions";
+    const before = refs[counter];
+    const after = latest[counter];
+    const last = history[0]!;
+    if (context.outage || context.seasonBoundary) return undefined;
+    if (deltas[counter] !== 1 || before === undefined || after !== before + 1) return undefined;
+    if ((deltas[opposite] ?? 0) > 0 || result.anomalies.includes(opposite) || result.anomalies.includes(counter)) return undefined;
+    // The delta must be measured against the immediately preceding, consistent snapshot.
+    if (last.anomalies.length > 0 || last.snapshot[counter] !== before) return undefined;
+    if (last.snapshot[opposite] !== undefined && latest[opposite] !== undefined && last.snapshot[opposite] !== latest[opposite]) return undefined;
+    const destination = normalizeDivision(latest.division);
+    if (!destination) return undefined;
+    const evidence = { counter, counterBefore: before, counterAfter: after, previousSnapshotAt: last.at, detectedAt: context.now } as const;
+    const observed = last.snapshot.division;
+    if (observed !== undefined) {
+      if (!isAdjacentTransition(direction, observed, destination.rawValue)) return undefined;
+      return { direction, previousDivision: observed, newDivision: destination.rawValue, evidence: { ...evidence, source: "observed" } };
+    }
+    // The previous division was never recorded: infer the single adjacent step, unless any older snapshot contradicts it.
+    const inferred = direction === "promotion" ? destination.rawValue + 1 : destination.rawValue - 1;
+    if (!isAdjacentTransition(direction, inferred, destination.rawValue)) return undefined;
+    if (history.some(s => s.snapshot.division !== undefined && s.snapshot.division !== inferred)) return undefined;
+    return { direction, previousDivision: inferred, newDivision: destination.rawValue, evidence: { ...evidence, source: "inferred_adjacent" } };
+  };
+
   const milestoneClaims: AchievementClaim[] = [];
   for (const { field, metric } of MILESTONE_FIELDS) {
     const value = latest[field];
@@ -135,7 +173,7 @@ export function evaluateSnapshot(input: {
   if (promotionDelta > 0 && valid(latest.promotions)) {
     const claims: AchievementClaim[] = [{
       kind: "promotion", scope: "ea_reported", metric: "promotions", value: latest.promotions, previous: refs.promotions, delta: promotionDelta,
-      division: divisionFor("promotion")
+      division: divisionFor("promotion"), divisionTransition: transitionFor("promotion")
     }];
     const total = crossedThreshold(refs.promotions ?? latest.promotions, latest.promotions, config.clubMilestones.promotions);
     if (total !== undefined) claims.push({ kind: "club_milestone", scope: "ea_reported", metric: "promotions", value: total, threshold: total });
@@ -161,7 +199,7 @@ export function evaluateSnapshot(input: {
         clubName,
         claims: stripUndefined([{
           kind: "relegation", scope: "ea_reported", metric: "relegations", value: latest.relegations, previous: refs.relegations, delta: relegationDelta,
-          division: divisionFor("relegation")
+          division: divisionFor("relegation"), divisionTransition: transitionFor("relegation")
         } satisfies AchievementClaim])
       }
     });

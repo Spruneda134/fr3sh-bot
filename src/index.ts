@@ -73,6 +73,8 @@ async function main() {
         config: {
           enabled: env.GRAPHICS_ENABLED,
           matchResultEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
+          promotionEnabled: env.PROMOTION_GRAPHICS_ENABLED,
+          relegationEnabled: env.RELEGATION_GRAPHICS_ENABLED,
           clubName: env.CLUB_NAME,
           postFriendlyMatches: env.POST_FRIENDLY_MATCHES,
           live: publisher.canPublish
@@ -84,6 +86,8 @@ async function main() {
   logger.info({
     graphicsEnabled: env.GRAPHICS_ENABLED,
     matchResultGraphicsEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
+    promotionGraphicsEnabled: env.PROMOTION_GRAPHICS_ENABLED,
+    relegationGraphicsEnabled: env.RELEGATION_GRAPHICS_ENABLED,
     graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT
   }, "Graphics configuration");
 

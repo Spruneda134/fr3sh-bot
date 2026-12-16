@@ -74,6 +74,8 @@ const schema = z.object({
   POST_FRIENDLY_MATCHES: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   GRAPHICS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   MATCH_RESULT_GRAPHICS_ENABLED: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
+  PROMOTION_GRAPHICS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  RELEGATION_GRAPHICS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   GRAPHICS_FALLBACK_TO_TEXT: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
   POST_SESSION_RECAPS: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
   MIN_MATCHES_FOR_SESSION_RECAP: z.coerce.number().positive().default(3),

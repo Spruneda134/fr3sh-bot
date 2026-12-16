@@ -2,6 +2,7 @@ import { EventEngine, passingAccuracy } from "../events/event-engine.js";
 import type { DetectedEvent, Match, PlayerMatchStats } from "../types/index.js";
 import { achievementFacts, parseClaims, verifyClaimAgainstMatch, type AchievementFacts } from "./achievements.js";
 import { summarizeSession, type RecapSummary } from "../services/session-recap.js";
+import { divisionName } from "../divisions/divisions.js";
 
 export interface PlayerFacts {
   username: string;
@@ -69,7 +70,8 @@ export interface FactSheet {
   callback?: CallbackFacts;
   /** True only when the same player earned a comparable achievement in the immediately previous match. */
   repeatPerformance?: boolean;
-  division?: number;
+  /** Visible name of the club's current division, from a supported EA identifier only. */
+  division?: string;
   /** Verified promotions, relegations, milestones and records. Absent unless the detector produced them. */
   achievement?: AchievementFacts;
   /** Verified session summary, derived from stored matches. */
@@ -199,7 +201,7 @@ export function buildFactSheet(input: FactInput): FactSheet {
   if (claims === null) return unverified(event, clubName, "the achievement claims are malformed");
   if (CLUB_LEVEL_TYPES.has(event.type)) {
     if (claims.length === 0) return unverified(event, clubName, "the club achievement has no verified claims");
-    return { verified: true, eventType: event.type, club: clubName, recentResults: [], division: input.currentDivision, achievement: achievementFacts(claims, clubName) };
+    return { verified: true, eventType: event.type, club: clubName, recentResults: [], division: divisionName(input.currentDivision), achievement: achievementFacts(claims, clubName) };
   }
   if ((event.type === "PLAYER_MILESTONE" && !event.matchId) || event.type === "MILESTONE_WATCH") {
     if (claims.length === 0 || claims.some(claim => claim.scope !== "ea_reported" || claim.threshold === undefined
@@ -262,7 +264,7 @@ export function buildFactSheet(input: FactInput): FactSheet {
       scoreline: `${m.clubScore}${DASH}${m.opponentScore}`,
       result: resultOf(m)
     })),
-    division: input.currentDivision,
+    division: divisionName(input.currentDivision),
     achievement: achievementFacts(claims, clubName)
   };
 
@@ -354,7 +356,7 @@ export function allowedNumbers(facts: FactSheet): AllowedNumbers {
   const shared = new Set<string>();
   const add = (...values: Array<number | undefined>) => values.forEach(v => norm(v).forEach(n => shared.add(n)));
   if (facts.match) add(facts.match.clubScore, facts.match.opponentScore, facts.match.goalDifference, facts.match.combinedGoals, facts.match.perfectRatings);
-  add(facts.streak?.length, facts.streak?.unbeaten, facts.division);
+  add(facts.streak?.length, facts.streak?.unbeaten, Number(/\d+/.exec(facts.division ?? "")?.[0]) || undefined);
   if (facts.achievement) add(...facts.achievement.numbers);
   if (facts.recap) {
     const r = facts.recap;

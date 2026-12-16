@@ -1,3 +1,5 @@
+import type { DivisionTransition } from "../divisions/divisions.js";
+
 export type AchievementKind =
   | "promotion"
   | "relegation"
@@ -29,6 +31,8 @@ export interface AchievementClaim {
   threshold?: number;
   /** Division confirmed by corroborating evidence; omitted when uncertain. */
   division?: number;
+  /** Verified single adjacent division move established when the event was detected. Never recomputed later. */
+  divisionTransition?: DivisionTransition;
   playerId?: string;
   username?: string;
   /** Verified club-first scoreline for match-level records, e.g. "9–2". */

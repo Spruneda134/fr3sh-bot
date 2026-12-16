@@ -2,7 +2,8 @@ import type { BotRepository } from "../database/repository.js";
 import type { DetectedEvent, Match } from "../types/index.js";
 import { hasMediaScope, type OAuthTokenManager } from "../twitter/oauth.js";
 import { MediaUploadError, type MediaFailureKind, type XMediaUploader } from "../twitter/media.js";
-import { matchResultAltText } from "./alt-text.js";
+import { divisionMovementAltText, matchResultAltText } from "./alt-text.js";
+import { DIVISION_GRAPHIC_EVENT_TYPES, divisionGraphicTransition } from "./division-eligibility.js";
 import type { GraphicsService } from "./graphics.service.js";
 
 export const GRAPHIC_EVENT_TYPES: ReadonlySet<string> = new Set(["MATCH_WIN", "MATCH_DRAW", "MATCH_LOSS"]);
@@ -37,6 +38,9 @@ export interface GraphicLogger {
 export interface MatchGraphicAttachmentConfig {
   enabled: boolean;
   matchResultEnabled: boolean;
+  /** Division graphics default to off; each direction is enabled independently. */
+  promotionEnabled?: boolean;
+  relegationEnabled?: boolean;
   clubName: string;
   postFriendlyMatches: boolean;
   /** Live publishing is active; false (dry-run or disabled bot) forbids any render or upload. */
@@ -53,7 +57,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
   constructor(
     private readonly deps: {
       repository: Pick<BotRepository, "getMatches">;
-      graphics: Pick<GraphicsService, "renderMatch">;
+      graphics: Pick<GraphicsService, "renderMatch" | "renderDivisionMovement">;
       uploader: Pick<XMediaUploader, "upload">;
       tokens: TokenSource | null;
       config: MatchGraphicAttachmentConfig;
@@ -78,9 +82,18 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     const { config, logger } = this.deps;
     const { queueId, event } = input;
     if (!config.enabled) return { status: "not_applicable", reason: "graphics_disabled" };
-    if (!GRAPHIC_EVENT_TYPES.has(event.type)) return { status: "not_applicable", reason: "unsupported_event_type" };
-    if (!config.matchResultEnabled) return { status: "not_applicable", reason: "match_result_graphics_disabled" };
+    const divisionEvent = DIVISION_GRAPHIC_EVENT_TYPES.has(event.type);
+    if (!divisionEvent && !GRAPHIC_EVENT_TYPES.has(event.type)) return { status: "not_applicable", reason: "unsupported_event_type" };
+    if (divisionEvent) {
+      const enabled = event.type === "CLUB_PROMOTION" ? config.promotionEnabled : config.relegationEnabled;
+      if (!enabled) return { status: "not_applicable", reason: "division_graphics_disabled" };
+    } else if (!config.matchResultEnabled) {
+      return { status: "not_applicable", reason: "match_result_graphics_disabled" };
+    }
     if (!config.live) return { status: "not_applicable", reason: "publishing_not_live" };
+    // An unverified transition is a not-applicable condition, never a failure, so the text announcement still publishes.
+    const transition = divisionEvent ? divisionGraphicTransition(event) : undefined;
+    if (divisionEvent && !transition) return { status: "not_applicable", reason: "division_transition_unverified" };
     logger?.info({ queueId, eventType: event.type }, "Graphic-eligible announcement detected");
 
     const cached = this.uploads.get(queueId);
@@ -90,20 +103,26 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     }
     this.uploads.delete(queueId);
 
-    const match = await this.lookupMatch(event);
-    if ("failure" in match) return this.fail(queueId, "lookup", match.failure, true);
+    let matchForGraphic: Match | undefined;
+    if (!transition) {
+      const match = await this.lookupMatch(event);
+      if ("failure" in match) return this.fail(queueId, "lookup", match.failure, true);
+      matchForGraphic = match.match;
+    }
 
     const authorization = await this.verifyAuthorization();
     if (authorization) return this.fail(queueId, "authorization", authorization, true, "missing_scope");
 
-    const rendered = await this.render(match.match);
+    const rendered = transition ? await this.renderDivision(transition) : await this.render(matchForGraphic!);
     if ("failure" in rendered) {
       return rendered.skip
         ? { status: "not_applicable", reason: rendered.failure }
         : this.fail(queueId, "render", rendered.failure, true);
     }
 
-    const altText = matchResultAltText(match.match, config.clubName);
+    const altText = transition
+      ? divisionMovementAltText({ direction: transition.direction, previousName: transition.previous.name, newName: transition.next.name }, config.clubName)
+      : matchResultAltText(matchForGraphic!, config.clubName);
     try {
       const uploaded = await this.upload(rendered.image, altText);
       this.uploads.set(queueId, { mediaId: uploaded.mediaId, expiresAt: Date.parse(uploaded.expiresAt) });
@@ -164,6 +183,17 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
       return "Stored X authorization could not be read.";
     }
     return undefined;
+  }
+
+  private async renderDivision(transition: NonNullable<ReturnType<typeof divisionGraphicTransition>>):   Promise<{ image: Buffer } | { failure: string; skip?: boolean }> {
+    const started = Date.now();
+    try {
+      const image = await this.deps.graphics.renderDivisionMovement({ direction: transition.direction, previous: transition.previous, next: transition.next });
+      this.deps.logger?.info({ durationMs: Date.now() - started, bytes: image.length }, "Division graphic rendered");
+      return { image };
+    } catch (error) {
+      return { failure: error instanceof Error ? `Graphic rendering failed: ${error.message}` : "Graphic rendering failed." };
+    }
   }
 
   private async render(match: Match): Promise<{ image: Buffer } | { failure: string; skip?: boolean }> {
