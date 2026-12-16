@@ -3,7 +3,25 @@ import type { OAuthTokenStore, OAuthTokens } from "./token-store.js";
 
 const TOKEN_URL = "https://api.x.com/2/oauth2/token";
 const AUTHORIZE_URL = "https://twitter.com/i/oauth2/authorize";
-const SCOPES = ["tweet.read", "tweet.write", "users.read", "offline.access"];
+export const OAUTH_SCOPES = ["tweet.read", "tweet.write", "users.read", "offline.access", "media"] as const;
+export const MEDIA_SCOPE = "media";
+// X documents media.write as a deprecated alias that existing tokens keep working with.
+const MEDIA_SCOPE_ALIAS = "media.write";
+const SCOPES = OAUTH_SCOPES;
+
+export function parseScopes(scope: string | undefined): string[] {
+  return (scope ?? "").split(/[\s,]+/u).filter(Boolean);
+}
+
+export function hasMediaScope(scopes: readonly string[]): boolean {
+  return scopes.includes(MEDIA_SCOPE) || scopes.includes(MEDIA_SCOPE_ALIAS);
+}
+
+/** Scopes required by the current authorization flow that a stored grant does not include. */
+export function missingScopes(scope: string | undefined): string[] {
+  const granted = parseScopes(scope);
+  return OAUTH_SCOPES.filter(required => required === MEDIA_SCOPE ? !hasMediaScope(granted) : !granted.includes(required));
+}
 
 export interface OAuthConfig {
   clientId: string;
@@ -115,6 +133,12 @@ export class OAuthTokenManager {
     return { accessToken: refreshed.accessToken, refreshed: true };
   }
 
+  /** Scopes recorded with the stored grant; null when no token is stored. Empty when the grant recorded none. */
+  async getGrantedScopes(): Promise<string[] | null> {
+    const current = await this.store.load();
+    return current ? parseScopes(current.scope) : null;
+  }
+
   /** Refreshes the access token now (e.g. after X rejected it), independent of the stored expiry. */
   async forceRefresh(): Promise<string> {
     const current = await this.store.load();
@@ -138,7 +162,8 @@ export class OAuthTokenManager {
       refresh_token: current.refreshToken
     });
     const response = await tokenRequest(this.config, parameters, this.fetcher);
-    const updated = { ...response, refreshToken: response.refreshToken || current.refreshToken };
+    // A refresh response that omits the scope must not erase the scopes recorded at authorization.
+    const updated = { ...response, refreshToken: response.refreshToken || current.refreshToken, scope: response.scope || current.scope };
     await this.store.save(updated);
     return updated;
   }

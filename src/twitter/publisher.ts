@@ -11,6 +11,11 @@ export interface PublishResult {
   retryAfterSeconds?: number;
 }
 
+export interface PublishOptions {
+  /** Uploaded media identifiers attached to this single post. */
+  mediaIds?: string[];
+}
+
 export class TwitterPublisher {
   constructor(
     private readonly tokens: OAuthTokenManager | null,
@@ -42,7 +47,7 @@ export class TwitterPublisher {
     }
   }
 
-  async publish(text: string): Promise<PublishResult> {
+  async publish(text: string, options: PublishOptions = {}): Promise<PublishResult> {
     if (this.config.dryRun || !this.config.botEnabled) return { ok: true, tweetId: "dry-run" };
     if (!this.tokens) return { ok: false, errorCode: 401, detail: "X OAuth token storage is not configured." };
     let accessToken: string;
@@ -51,7 +56,7 @@ export class TwitterPublisher {
     } catch (error) {
       return { ok: false, errorCode: 401, detail: error instanceof Error ? error.message : "X OAuth token refresh failed." };
     }
-    const first = await this.send(text, accessToken);
+    const first = await this.send(text, accessToken, options.mediaIds);
     if (first.errorCode !== 401 || first.ok) return first;
     // X rejected the token before creating anything, so one refresh and one resend cannot duplicate a tweet.
     try {
@@ -59,12 +64,12 @@ export class TwitterPublisher {
     } catch (error) {
       return { ok: false, errorCode: 401, permanent: true, detail: `X rejected the access token and it could not be refreshed: ${error instanceof Error ? error.message : "refresh failed"}. Run npm run bot:auth.` };
     }
-    const second = await this.send(text, accessToken);
+    const second = await this.send(text, accessToken, options.mediaIds);
     if (second.errorCode === 401) return { ...second, permanent: true, detail: "X rejected the access token even after a refresh. Run npm run bot:auth." };
     return second;
   }
 
-  private async send(text: string, accessToken: string): Promise<PublishResult> {
+  private async send(text: string, accessToken: string, mediaIds?: string[]): Promise<PublishResult> {
     try {
       const response = await this.fetcher("https://api.x.com/2/tweets", {
         method: "POST",
@@ -73,7 +78,7 @@ export class TwitterPublisher {
           "Content-Type": "application/json",
           Accept: "application/json"
         },
-        body: JSON.stringify({ text })
+        body: JSON.stringify(mediaIds?.length ? { text, media: { media_ids: mediaIds } } : { text })
       });
       if (response.ok) {
         const result = await response.json() as { data?: { id?: string } };

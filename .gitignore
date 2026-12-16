@@ -11,3 +11,4 @@ credentials*.json
 logs/
 .DS_Store
 coverage/
+output/

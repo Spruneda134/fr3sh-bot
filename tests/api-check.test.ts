@@ -86,4 +86,40 @@ describe("API integration checks", () => {
     expect(databaseMethods.every(method => method === "HEAD" || method === "GET")).toBe(true);
     expect(externalFetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
+
+  it("reports media authorization separately and only fails on it when graphics are enabled", async () => {
+    const run = async (scope: string, graphics: string) => {
+      const tokens: OAuthTokens = {
+        accessToken: "a", refreshToken: "r", expiresAt: new Date(Date.now() + 3_600_000).toISOString(), scope, tokenType: "bearer"
+      };
+      const env = loadEnv({
+        X_TOKEN_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString("base64"), X_CLIENT_ID: "c", GRAPHICS_ENABLED: graphics,
+        SUPABASE_URL: "https://project.supabase.co", SUPABASE_SECRET_KEY: "sb_secret_test"
+      });
+      const supabase = createClient("https://project.supabase.co", "sb_secret_test", {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: {
+          fetch: async (input, init) => {
+            const url = new URL(input instanceof Request ? input.url : String(input));
+            const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+            return method !== "HEAD" && url.pathname.endsWith("/x_oauth_tokens")
+              ? new Response(JSON.stringify({ id: 1 }), { status: 200, headers: { "Content-Type": "application/json" } })
+              : new Response(null, { status: 200 });
+          }
+        }
+      });
+      return runApiChecks(env, new MockProvider(), {
+        supabase, tokenStore: new TestTokenStore(tokens),
+        tokenManager: { getAccessTokenInfo: async () => ({ accessToken: "a", refreshed: false }) },
+        fetcher: async () => new Response(JSON.stringify({ data: { id: "1", username: "u" } }), { status: 200 })
+      });
+    };
+    const lacking = await run("tweet.read tweet.write users.read offline.access", "true");
+    expect(lacking.mediaAuthorization).toMatchObject({ status: "fail", scopeGranted: false });
+    expect(lacking.status).toBe("fail");
+    expect((await run("tweet.read tweet.write users.read offline.access", "false")).mediaAuthorization.status).toBe("skipped");
+    const granted = await run("tweet.read tweet.write users.read offline.access media", "true");
+    expect(granted.mediaAuthorization).toMatchObject({ status: "pass", scopeGranted: true });
+    expect(granted.mediaAuthorization.requiresLiveTest.length).toBeGreaterThan(0);
+  });
 });

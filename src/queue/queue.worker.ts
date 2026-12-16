@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BotRepository, QueueItem } from "../database/repository.js";
 import type { TwitterPublisher } from "../twitter/publisher.js";
 import { publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
+import type { GraphicAttachmentProvider, GraphicLogger, GraphicPreparation } from "../graphics/attachment.service.js";
 
 export interface QueueWorkerOptions {
   maxPerDay: number;
@@ -12,6 +13,11 @@ export interface QueueWorkerOptions {
   leaseSeconds?: number;
   workerId?: string;
   characterNameOverrides?: Record<string, string>;
+  /** Attaches generated match graphics to supported announcements; absent means text-only publishing. */
+  graphics?: GraphicAttachmentProvider;
+  /** When a graphic cannot be attached, publish the original text instead of holding the announcement. */
+  graphicsFallbackToText?: boolean;
+  logger?: GraphicLogger;
 }
 
 /** UTC instant of local midnight for `now` in the given IANA timezone. */
@@ -96,14 +102,39 @@ export class QueueWorker {
       return { ...item, status: "requires_review", lastError: problem };
     }
 
+    // Rendering and uploading happen before the publish intent is recorded: they create no post, so a crash
+    // here only leaves an unused media identifier and the item is safely claimed again.
+    let mediaIds: string[] | undefined;
+    if (this.options.graphics) {
+      let prepared: GraphicPreparation;
+      try {
+        prepared = await this.options.graphics.prepare({ queueId: item.id, event });
+      } catch {
+        prepared = { status: "failed", stage: "render", reason: "Graphic preparation failed unexpectedly.", permanent: false };
+      }
+      if (prepared.status === "ready") {
+        mediaIds = [prepared.mediaId];
+      } else if (prepared.status === "failed") {
+        if (this.options.graphicsFallbackToText ?? true) {
+          this.options.logger?.warn({ queueId: item.id, stage: prepared.stage, kind: prepared.kind }, "Publishing text-only: graphic unavailable");
+        } else {
+          return this.holdForGraphic(item, prepared);
+        }
+      }
+    }
+
     // Recorded before the network call: if the process dies after this point the tweet is never resent blindly.
     if (!(await this.repository.markPublishStarted(item.id, this.workerId))) return null;
 
-    const result = await this.publisher.publish(item.text);
+    const result = await this.publisher.publish(item.text, mediaIds ? { mediaIds } : undefined);
     if (result.ok && result.tweetId) {
+      this.options.graphics?.release(item.id);
       await this.persistPublished(item.id, result.tweetId);
+      if (mediaIds) this.options.logger?.info({ queueId: item.id, tweetId: result.tweetId }, "Published announcement with graphic");
       return { ...item, status: "published", xTweetId: result.tweetId };
     }
+    // A definite rejection created no post; a retry uploads fresh media rather than trusting a rejected identifier.
+    if (mediaIds && !result.ambiguous) this.options.graphics?.invalidate(item.id);
 
     const attempts = item.attempts + 1;
     const error = result.detail ?? `Publish failed${result.errorCode ? ` (HTTP ${result.errorCode})` : ""}`;
@@ -121,6 +152,20 @@ export class QueueWorker {
       return { ...item, status: "failed", attempts, lastError: error };
     }
     const delaySeconds = result.retryAfterSeconds ?? Math.min(3600, 60 * (2 ** attempts));
+    const nextAttemptAt = new Date(this.clock().getTime() + delaySeconds * 1000).toISOString();
+    await this.repository.failTweet(item.id, this.workerId, { status: "retrying", attempts, nextAttemptAt, error });
+    return { ...item, status: "retrying", attempts, nextAttemptAt, lastError: error };
+  }
+
+  /** The graphic is required (text fallback disabled): nothing is published, the item is retried or failed. */
+  private async holdForGraphic(item: QueueItem, prepared: Extract<GraphicPreparation, { status: "failed" }>): Promise<QueueItem> {
+    const attempts = item.attempts + 1;
+    const error = `graphic_required: ${prepared.reason}`;
+    if (attempts >= (this.options.maxRetries ?? 3)) {
+      await this.repository.failTweet(item.id, this.workerId, { status: "failed", attempts, error });
+      return { ...item, status: "failed", attempts, lastError: error };
+    }
+    const delaySeconds = prepared.retryAfterSeconds ?? (prepared.permanent ? AUTH_PAUSE_MS / 1000 : Math.min(3600, 60 * (2 ** attempts)));
     const nextAttemptAt = new Date(this.clock().getTime() + delaySeconds * 1000).toISOString();
     await this.repository.failTweet(item.id, this.workerId, { status: "retrying", attempts, nextAttemptAt, error });
     return { ...item, status: "retrying", attempts, nextAttemptAt, lastError: error };

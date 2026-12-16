@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { createAuthorizationUrl, createPkcePair, exchangeAuthorizationCode, secureStateMatches, type OAuthConfig } from "./oauth.js";
+import { createAuthorizationUrl, createPkcePair, exchangeAuthorizationCode, missingScopes, parseScopes, secureStateMatches, type OAuthConfig } from "./oauth.js";
 import type { OAuthTokenStore } from "./token-store.js";
 
 export async function authorizeX(config: OAuthConfig, store: OAuthTokenStore, timeoutMs = 5 * 60_000): Promise<void> {
@@ -61,6 +61,12 @@ export async function authorizeX(config: OAuthConfig, store: OAuthTokenStore, ti
     if (!tokens.refreshToken) throw new Error("X did not return a refresh token. Verify that offline.access was granted.");
     await store.save(tokens);
     console.log("X OAuth tokens were securely stored in Supabase.");
+    const missing = missingScopes(tokens.scope);
+    if (missing.length > 0) {
+      console.warn(`Warning: X did not report these scopes as granted: ${missing.join(", ")}. Enable them in the X developer portal app settings and run npm run bot:auth again.`);
+    } else {
+      console.log(`Granted scopes: ${parseScopes(tokens.scope).join(" ")}`);
+    }
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }

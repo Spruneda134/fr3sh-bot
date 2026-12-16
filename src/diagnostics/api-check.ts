@@ -2,7 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Env } from "../config/env.js";
 import { createSupabaseClient } from "../database/client.js";
 import type { ClubsProvider } from "../providers/provider.interface.js";
-import { OAuthTokenManager } from "../twitter/oauth.js";
+import { OAuthTokenManager, hasMediaScope, parseScopes } from "../twitter/oauth.js";
 import { SupabaseOAuthTokenStore, type OAuthTokenStore } from "../twitter/token-store.js";
 
 export type CheckStatus = "pass" | "fail" | "skipped";
@@ -14,8 +14,19 @@ export interface IntegrationCheck {
   username?: string;
 }
 
+export interface MediaAuthorizationReport {
+  status: CheckStatus;
+  scopeGranted: boolean | "unknown";
+  /** What this check could confirm without uploading anything. */
+  verified: string[];
+  /** Capabilities that only a real media upload can confirm. */
+  requiresLiveTest: string[];
+  detail: string;
+}
+
 export interface ApiCheckReport {
   status: CheckStatus;
+  mediaAuthorization: MediaAuthorizationReport;
   checks: {
     supabaseConnectivity: IntegrationCheck;
     requiredDatabaseTables: IntegrationCheck;
@@ -144,6 +155,7 @@ export async function runApiChecks(
   }
 
   let decryptedTokenAvailable = false;
+  let grantedScope: string | undefined;
   if (checks.encryptedXOAuthTokenAvailability.status === "pass") {
     if (!env.X_TOKEN_ENCRYPTION_KEY) {
       checks.xOAuthTokenDecryption = {
@@ -168,6 +180,7 @@ export async function runApiChecks(
         try {
           const tokens = await tokenStore.load();
           decryptedTokenAvailable = tokens !== null;
+          grantedScope = tokens?.scope;
           checks.xOAuthTokenDecryption = tokens
             ? { status: "pass", detail: "Stored X OAuth tokens decrypted successfully." }
             : { status: "fail", detail: "The encrypted X OAuth token record could not be loaded." };
@@ -248,11 +261,44 @@ export async function runApiChecks(
     checks.fcDataProvider = { status: "fail", detail: `${provider.name} provider check failed.` };
   }
 
-  const statuses = Object.values(checks).map(check => check.status);
+  const mediaAuthorization = mediaAuthorizationReport(env, decryptedTokenAvailable, grantedScope);
+  const statuses = [...Object.values(checks).map(check => check.status), ...(env.GRAPHICS_ENABLED ? [mediaAuthorization.status] : [])];
   const status: CheckStatus = statuses.includes("fail")
     ? "fail"
     : statuses.includes("skipped")
       ? "skipped"
       : "pass";
-  return { status, checks };
+  return { status, mediaAuthorization, checks };
+}
+
+const LIVE_ONLY_CAPABILITIES = [
+  "X accepts image uploads for this app and account (access tier and credits)",
+  "Alt text submission via the media metadata endpoint",
+  "Attaching an uploaded image to a post"
+];
+
+function mediaAuthorizationReport(env: Env, tokenAvailable: boolean, scope: string | undefined): MediaAuthorizationReport {
+  const required = env.GRAPHICS_ENABLED;
+  const base = { requiresLiveTest: LIVE_ONLY_CAPABILITIES };
+  if (!tokenAvailable) {
+    return { ...base, status: required ? "fail" : "skipped", scopeGranted: "unknown", verified: [], detail: "No decrypted X OAuth grant was available to inspect." };
+  }
+  const scopes = parseScopes(scope);
+  if (scopes.length === 0) {
+    return {
+      ...base, status: required ? "fail" : "skipped", scopeGranted: "unknown", verified: [],
+      detail: "The stored grant recorded no scopes, so media permission cannot be confirmed. Run npm run bot:auth."
+    };
+  }
+  if (!hasMediaScope(scopes)) {
+    return {
+      ...base, status: required ? "fail" : "skipped", scopeGranted: false, verified: [],
+      detail: `The stored grant lacks the media scope${required ? "" : " (needed only when GRAPHICS_ENABLED=true)"}. Run npm run bot:auth to reauthorize.`
+    };
+  }
+  return {
+    ...base, status: "pass", scopeGranted: true,
+    verified: ["The stored OAuth grant includes the media scope"],
+    detail: "The stored grant includes the media scope. No image was uploaded; run npm run bot:test-graphic to preview, then --confirm for the controlled live test."
+  };
 }

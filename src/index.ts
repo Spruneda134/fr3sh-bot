@@ -12,6 +12,9 @@ import { createSupabaseClient } from "./database/client.js";
 import { SupabaseOAuthTokenStore } from "./twitter/token-store.js";
 import { OAuthTokenManager } from "./twitter/oauth.js";
 import { characterOverrides } from "./services/ea-members.js";
+import { GraphicsService } from "./graphics/graphics.service.js";
+import { MatchGraphicAttachmentService } from "./graphics/attachment.service.js";
+import { XMediaUploader } from "./twitter/media.js";
 
 async function main() {
   const env = loadEnv();
@@ -58,8 +61,31 @@ async function main() {
     timezone: env.TIMEZONE,
     maxRetries: env.MAX_PUBLISH_RETRIES,
     characterNameOverrides: characterOverrides(env.CHARACTER_NAME_OVERRIDES),
-    workerId
+    workerId,
+    logger,
+    graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT,
+    ...(env.GRAPHICS_ENABLED ? {
+      graphics: new MatchGraphicAttachmentService({
+        repository,
+        graphics: new GraphicsService({ clubName: env.CLUB_NAME, postFriendlyMatches: env.POST_FRIENDLY_MATCHES }),
+        uploader: new XMediaUploader(),
+        tokens: oauthTokens,
+        config: {
+          enabled: env.GRAPHICS_ENABLED,
+          matchResultEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
+          clubName: env.CLUB_NAME,
+          postFriendlyMatches: env.POST_FRIENDLY_MATCHES,
+          live: publisher.canPublish
+        },
+        logger
+      })
+    } : {})
   });
+  logger.info({
+    graphicsEnabled: env.GRAPHICS_ENABLED,
+    matchResultGraphicsEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
+    graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT
+  }, "Graphics configuration");
 
   let stopping = false;
   let pollTimer: NodeJS.Timeout | undefined;

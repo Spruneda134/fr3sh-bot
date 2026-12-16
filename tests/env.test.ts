@@ -6,4 +6,22 @@ describe("environment configuration", () => {
     const env = loadEnv({ SUPABASE_SECRET_KEY: "sb_secret_test" });
     expect(env.SUPABASE_SECRET_KEY).toBe("sb_secret_test");
   });
+
+  it("keeps graphics disabled by default while validating the graphics flags", () => {
+    const defaults = loadEnv({});
+    expect(defaults.GRAPHICS_ENABLED).toBe(false);
+    expect(defaults.MATCH_RESULT_GRAPHICS_ENABLED).toBe(true);
+    expect(defaults.GRAPHICS_FALLBACK_TO_TEXT).toBe(true);
+
+    const enabled = loadEnv({
+      GRAPHICS_ENABLED: "true",
+      MATCH_RESULT_GRAPHICS_ENABLED: "false",
+      GRAPHICS_FALLBACK_TO_TEXT: "false"
+    });
+    expect(enabled).toMatchObject({
+      GRAPHICS_ENABLED: true,
+      MATCH_RESULT_GRAPHICS_ENABLED: false,
+      GRAPHICS_FALLBACK_TO_TEXT: false
+    });
+  });
 });

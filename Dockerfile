@@ -12,5 +12,8 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/fixtures ./fixtures
+COPY --from=build /app/src/assets/graphics/backgrounds ./dist/src/assets/graphics/backgrounds
+COPY --from=build /app/src/assets/graphics/branding ./dist/src/assets/graphics/branding
+COPY --from=build /app/src/assets/graphics/fonts ./dist/src/assets/graphics/fonts
 USER node
 CMD ["node", "dist/src/index.js"]

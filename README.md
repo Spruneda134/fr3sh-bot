@@ -211,6 +211,46 @@ npm run bot:preview-tweets -- --ai
 
 The preview shows each tweet's source, weighted length, validation result, rejected drafts, request count and token usage, plus totals.
 
+## Full-time match graphic previews
+
+The local full-time renderer uses the repository's `src/assets/graphics` background and crest with Sharp and bundled Oswald / Noto Sans variable fonts. Both fonts are distributed under the SIL Open Font License 1.1; their license copies are in `src/assets/graphics/fonts`. Rendering is deterministic and does not use OpenAI, Supabase, or X.
+
+Generate ten fixed fixture previews without loading environment configuration:
+
+```
+npm run bot:preview-graphics
+```
+
+The PNGs are written to the ignored `output/graphics` directory. A read-only live preview can render up to five recent completed eligible matches from the configured provider:
+
+```
+npm run bot:preview-graphics -- --live
+```
+
+Live preview only reads the provider; it does not start the worker, access the repository, change the queue, or publish/upload anything. Friendlies are included only when `POST_FRIENDLY_MATCHES=true`.
+
+The `GRAPHICS_ENABLED`, `MATCH_RESULT_GRAPHICS_ENABLED`, and `GRAPHICS_FALLBACK_TO_TEXT` settings default to `false`, `true`, and `true`.
+
+### Publishing graphics to X
+
+When `GRAPHICS_ENABLED=true` and `MATCH_RESULT_GRAPHICS_ENABLED=true`, queued `MATCH_WIN`, `MATCH_DRAW` and `MATCH_LOSS` announcements are published as one post: the existing caption with the full-time PNG attached. All other announcement types stay text-only. Nothing is rendered or uploaded in dry-run, when `BOT_ENABLED=false`, or when graphics are disabled.
+
+The worker verifies the match against stored match data, renders the graphic, uploads it (`POST /2/media/upload`), sets deterministic alt text (`POST /2/media/metadata`), and only then records the publish intent and creates the post with `media.media_ids`. A failure before that point creates no post. Uploaded media IDs are cached in memory per queue item and reused for retries until close to expiry (a restart simply re-uploads). If the post outcome is uncertain, the item goes to `requires_review` and is never reposted.
+
+- `GRAPHICS_FALLBACK_TO_TEXT=true` (default): if the graphic cannot be prepared, the caption is published as text.
+- `GRAPHICS_FALLBACK_TO_TEXT=false`: the post is held and retried with backoff (permanent problems such as a missing scope retry every 30 minutes) and then fails with `graphic_required`; no text-only post is made.
+- Setting `GRAPHICS_ENABLED=false` returns immediately to text-only posting. No database migration is required.
+
+Media uploads need the `media` OAuth scope (X treats the older `media.write` as an alias). Existing authorizations lack it, so run `npm run bot:auth` once and confirm with `npm run bot:check-api`, which reports a separate `mediaAuthorization` section. That check only inspects the stored scope; upload access, credits and alt-text submission can only be confirmed by a real upload via `bot:test-graphic`.
+
+### X media requirements
+
+Image upload and alt-text metadata require the `media` scope. X documents image uploads at `POST https://api.x.com/2/media/upload`, then attaching the returned media ID in `media.media_ids` to `POST https://api.x.com/2/tweets`. Its documented image limit is 5 MB; supported formats include JPEG, PNG, GIF, and WebP. If upload processing reports `processing_info`, the bot polls until successful and uses the returned expiration value. Alt text is set through `POST https://api.x.com/2/media/metadata` with a 1,000-character maximum.
+
+Developer access and pay-per-use credits are account-specific. X's published pricing lists post creation at $0.015/request and media metadata at $0.005/request, but does not separately list an upload charge; verify current access and pricing in the developer console. Each graphic post therefore makes an upload, a metadata and a post request.
+
+Official references: [media upload](https://docs.x.com/x-api/media/upload-media), [create post](https://docs.x.com/x-api/posts/create-post), [media limits](https://docs.x.com/x-api/media/introduction), [OAuth scopes](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code#scopes), [media metadata / alt text](https://docs.x.com/x-api/media/create-media-metadata), and [pricing](https://docs.x.com/x-api/getting-started/pricing).
+
 ## Commands
 
 - `npm run dev` - watch mode worker
@@ -225,9 +265,11 @@ The preview shows each tweet's source, weighted length, validation result, rejec
 - `npm run bot:seed` - load recent matches into isolated memory without events
 - `npm run bot:init-baseline` - dry-run plan for the historical baseline (`-- --confirm` writes it to Supabase)
 - `npm run bot:check-api` - verify Supabase, X OAuth, and FC data-provider integrations
+- `npm run bot:preview-graphics` - read-only fixture graphics; add `-- --live` to preview up to five provider matches
 - `npm run bot:status` - read-only persisted state and queue/match counts from Supabase
 - `npm run bot:simulate` - generate a fixture event preview
 - `npm run bot:auth` - authorize the X account once using local OAuth 2.0 PKCE
 - `npm run bot:test-tweet` - preview a single live test tweet; add `-- --confirm` to publish it. Requires `BOT_ENABLED=true` and `DRY_RUN=false`, makes one attempt (never retried), and does not start the worker or touch the queue.
+- `npm run bot:test-graphic` - render a clearly labeled sample graphic (fixture data, never a real result) to `output/graphics/test-graphic.png` and print the caption, alt text and a readiness checklist; nothing is uploaded. Add `-- --confirm` to upload it and publish exactly one labeled test post (requires `BOT_ENABLED=true`, `DRY_RUN=false`, `GRAPHICS_ENABLED=true` and the `media` scope). One attempt only; an uncertain outcome is reported, never retried. It does not start the worker or touch the queue.
 
 `npm run bot:check-api` reports `pass`, `fail`, or `skipped` separately for Supabase connectivity and required tables, encrypted X token availability and decryption, X token validity/refresh and account identity, and the configured FC data provider. It uses read-only probes and does not process matches or publish tweets. An expiring X access token may be refreshed and the rotated token persisted during the check.

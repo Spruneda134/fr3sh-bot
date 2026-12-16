@@ -22,6 +22,7 @@ describe("X OAuth 2.0 PKCE", () => {
     expect(url.searchParams.get("code_challenge")).toBe(challenge);
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
     expect(url.searchParams.get("scope")).toContain("offline.access");
+    expect(url.searchParams.get("scope")?.split(" ")).toContain("media");
     expect(url.searchParams.get("redirect_uri")).toBe(config.redirectUri);
   });
 

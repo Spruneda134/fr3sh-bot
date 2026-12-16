@@ -20,17 +20,21 @@
     "bot:check-api": "tsx scripts/cli.ts check-api",
     "bot:inspect-club": "tsx scripts/cli.ts inspect-club",
     "bot:preview-tweets": "tsx scripts/cli.ts preview-tweets",
+    "bot:preview-graphics": "tsx scripts/preview-graphics.ts",
     "bot:status": "tsx scripts/cli.ts status",
     "bot:init-baseline": "tsx scripts/cli.ts init-baseline",
     "bot:simulate": "tsx scripts/cli.ts simulate",
     "bot:auth": "tsx scripts/auth.ts",
-    "bot:test-tweet": "tsx scripts/test-tweet.ts"
+    "bot:test-tweet": "tsx scripts/test-tweet.ts",
+    "bot:test-graphic": "tsx scripts/test-graphic.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
     "dotenv": "^18.0.10",
+    "fontkit": "^3.1.1",
     "openai": "^4.77.0",
     "pino": "^9.6.0",
+    "sharp": "^0.35.6",
     "zod": "^3.24.1"
   },
   "devDependencies": {
