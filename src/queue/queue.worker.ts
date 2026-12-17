@@ -2,7 +2,19 @@ import { randomUUID } from "node:crypto";
 import type { BotRepository, GraphicDecision, QueueItem } from "../database/repository.js";
 import type { TwitterPublisher } from "../twitter/publisher.js";
 import { publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
+import {
+  aggregatePlayerStandouts,
+  formatPlayerStandouts,
+  validateStandoutLeader,
+  type PlayerStandoutLeader,
+  type StandoutCategory
+} from "../services/player-standouts.js";
+import { buildGenerationContext } from "../generation/context.js";
+import { TemplateGenerator } from "../generation/template.generator.js";
+import { formatRecapDateRange } from "../services/recap-dates.js";
+import { completionTimestampEvidence, type MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
 import type { GraphicAttachmentProvider, GraphicLogger, GraphicPreparation } from "../graphics/attachment.service.js";
+import type { DetectedEvent, Match } from "../types/index.js";
 
 export interface QueueWorkerOptions {
   maxPerDay: number;
@@ -12,6 +24,9 @@ export interface QueueWorkerOptions {
   maxRetries?: number;
   leaseSeconds?: number;
   workerId?: string;
+  clubName?: string;
+  timestampPolicy?: MatchTimestampPolicy;
+  weeklyMinRatedAppearances?: number;
   characterNameOverrides?: Record<string, string>;
   /** Attaches generated match graphics to supported announcements; absent means text-only publishing. */
   graphics?: GraphicAttachmentProvider;
@@ -43,6 +58,39 @@ export function startOfDayInTimezone(now: Date, timezone: string): Date {
 }
 
 const AUTH_PAUSE_MS = 30 * 60_000;
+const STANDOUT_CATEGORIES = new Set<StandoutCategory>([
+  "goals", "assists", "rating", "saves", "tackles", "cleanSheets", "playerOfTheMatch"
+]);
+
+function parseStandoutLeaders(value: unknown): PlayerStandoutLeader[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const leaders: PlayerStandoutLeader[] = [];
+  for (const valueEntry of value) {
+    if (!valueEntry || typeof valueEntry !== "object" || Array.isArray(valueEntry)) return undefined;
+    const entry = valueEntry as Record<string, unknown>;
+    if (typeof entry.category !== "string" || !STANDOUT_CATEGORIES.has(entry.category as StandoutCategory)
+      || !Array.isArray(entry.playerIds) || !entry.playerIds.every(id => typeof id === "string")
+      || !Array.isArray(entry.names) || !entry.names.every(name => typeof name === "string" && name.length > 0)
+      || entry.playerIds.length === 0 || entry.playerIds.length !== entry.names.length
+      || typeof entry.value !== "number" || !Number.isFinite(entry.value) || entry.value <= 0) return undefined;
+    leaders.push({
+      category: entry.category as StandoutCategory,
+      playerIds: entry.playerIds,
+      names: entry.names,
+      value: entry.value
+    });
+  }
+  return leaders;
+}
+
+function sameStandoutLeaders(left: PlayerStandoutLeader[], right: PlayerStandoutLeader[]): boolean {
+  return left.length === right.length && left.every((leader, index) => {
+    const expected = right[index];
+    return expected !== undefined && leader.category === expected.category && leader.value === expected.value
+      && leader.playerIds.length === expected.playerIds.length && leader.playerIds.every((id, i) => id === expected.playerIds[i])
+      && leader.names.length === expected.names.length && leader.names.every((name, i) => name === expected.names[i]);
+  });
+}
 
 export class QueueWorker {
   readonly workerId: string;
@@ -88,10 +136,18 @@ export class QueueWorker {
       || (claim.kind === "player_milestone" && claim.scope !== "ea_reported"));
     const playerId = typeof event.data.playerId === "string" ? event.data.playerId : undefined;
     const name = playerId ? names.get(playerId) : undefined;
+    const standoutProblem = event.type === "SESSION_STANDOUTS" || event.type === "WEEKLY_STANDOUTS"
+      ? await this.validateStandouts(event, item.text, names)
+      : undefined;
+    const recapProblem = event.type === "WEEKLY_RECAP" ? await this.validateWeeklyRecap(event, item.text) : undefined;
     const problem = queued.publicCopyVersion !== 2 ? "public copy version requires review"
       : unsafeMilestone || (event.type === "PLAYER_MILESTONE"
         && !claims.some(claim => claim && typeof claim === "object" && claim.kind === "player_milestone" && claim.scope === "ea_reported"))
         ? "local or unverified player milestone requires review"
+        : standoutProblem
+          ? standoutProblem
+        : recapProblem
+          ? recapProblem
         : playerId && (!name || event.data.username !== name || !item.text.toLowerCase().includes(name.toLowerCase()))
           ? "player identity or character name requires review"
           : publicCopyProblem(item.text, members, names);
@@ -168,6 +224,131 @@ export class QueueWorker {
     const nextAttemptAt = new Date(this.clock().getTime() + delaySeconds * 1000).toISOString();
     await this.repository.failTweet(item.id, this.workerId, { status: "retrying", attempts, nextAttemptAt, error });
     return { ...item, status: "retrying", attempts, nextAttemptAt, lastError: error };
+  }
+
+  private async validateStandouts(
+    event: DetectedEvent,
+    text: string,
+    names: Map<string, string>
+  ): Promise<string | undefined> {
+    const leaders = parseStandoutLeaders(event.data.leaders);
+    if (!leaders || leaders.length === 0 || leaders.some(leader => !validateStandoutLeader(leader, names))) {
+      return "standout leaders or current verified player identities require review";
+    }
+    const rawIds = event.data.matchIds;
+    if (!Array.isArray(rawIds) || !rawIds.every((id): id is string => typeof id === "string")) {
+      return "standout match evidence is malformed";
+    }
+    const matchIds = rawIds;
+    if (matchIds.length === 0 || new Set(matchIds).size !== matchIds.length) return "standout match evidence is malformed";
+    const weekly = event.type === "WEEKLY_STANDOUTS";
+    const startAt = weekly ? event.data.intervalStartAt : event.data.sessionStartAt;
+    const endAt = weekly ? event.data.intervalEndAt : event.data.sessionEndAt;
+    if (typeof startAt !== "string" || typeof endAt !== "string") return "standout evidence interval is missing";
+    const end = Date.parse(endAt);
+    const exclusiveEnd = weekly ? end : end + 1;
+    if (!Number.isFinite(Date.parse(startAt)) || !Number.isFinite(exclusiveEnd) || exclusiveEnd <= Date.parse(startAt)) {
+      return "standout evidence interval is invalid";
+    }
+    const policy = this.options.timestampPolicy ?? { eaSemantics: "unverified", legacySource: "unknown" };
+    if (weekly && await this.repository.hasUnverifiedCompetitiveMatchesObservedSince(startAt, policy)) {
+      return "weekly standout archive contains matches with ambiguous reporting-week membership";
+    }
+    const minimum = event.data.minimumRatedAppearances;
+    if (typeof minimum !== "number" || !Number.isSafeInteger(minimum) || minimum < 1) {
+      return "standout rating threshold is missing";
+    }
+    if (weekly && minimum !== (this.options.weeklyMinRatedAppearances ?? 5)) {
+      return "weekly standout rating threshold has changed";
+    }
+    const matches: Match[] = [];
+    let offset = 0;
+    while (true) {
+      const page = await this.repository.getMatchesInInterval(startAt, new Date(exclusiveEnd).toISOString(), offset, 500);
+      matches.push(...page.matches);
+      if (!page.hasMore) break;
+      if (page.matches.length === 0) return "standout match evidence pagination is incomplete";
+      offset += page.matches.length;
+    }
+    const includeFriendly = !weekly && event.data.postFriendlyMatches === true;
+    if (!weekly && typeof event.data.postFriendlyMatches !== "boolean") {
+      return "session standout friendly-match policy is missing";
+    }
+    const eligible = matches.filter(match => match.completed
+      && (includeFriendly || match.competitionType !== "friendly"));
+    if (eligible.length !== matchIds.length || eligible.some(match => !matchIds.includes(match.id))
+      || matchIds.some(id => !eligible.some(match => match.id === id))) {
+      return "standout claims do not match the complete archived match interval";
+    }
+    if (weekly && eligible.some(match => completionTimestampEvidence(match, policy) === "unverified")) {
+      return "weekly standout completion timestamps are not verified";
+    }
+    const computed = aggregatePlayerStandouts(eligible, names, minimum);
+    const dateLabel = formatRecapDateRange(startAt, new Date(weekly ? end - 1 : end).toISOString(),
+      this.options.timezone ?? "America/Chicago");
+    if (!sameStandoutLeaders(leaders, computed)
+      || formatPlayerStandouts(computed, weekly ? "WEEKLY" : "SESSION", dateLabel) !== text) {
+      return "standout copy is not reproducible from archived match evidence";
+    }
+    return undefined;
+  }
+
+  private async validateWeeklyRecap(event: DetectedEvent, text: string): Promise<string | undefined> {
+    const start = event.data.intervalStartAt;
+    const end = event.data.intervalEndAt;
+    const rawIds = event.data.matchIds;
+    if (typeof start !== "string" || typeof end !== "string" || !Array.isArray(rawIds)
+      || !rawIds.every((id): id is string => typeof id === "string")) {
+      return "weekly recap evidence is malformed";
+    }
+    const startAt = Date.parse(start);
+    const endAt = Date.parse(end);
+    if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || startAt >= endAt
+      || rawIds.length === 0 || new Set(rawIds).size !== rawIds.length) {
+      return "weekly recap interval or match evidence is invalid";
+    }
+    const policy = this.options.timestampPolicy ?? { eaSemantics: "unverified", legacySource: "unknown" };
+    if (await this.repository.hasUnverifiedCompetitiveMatchesObservedSince(start, policy)) {
+      return "weekly recap archive contains matches with ambiguous reporting-week membership";
+    }
+    const matches: Match[] = [];
+    let offset = 0;
+    while (true) {
+      const page = await this.repository.getMatchesInInterval(start, end, offset, 500);
+      matches.push(...page.matches);
+      if (!page.hasMore) break;
+      if (page.matches.length === 0) return "weekly recap archive pagination is incomplete";
+      offset += page.matches.length;
+    }
+    if (matches.some(match => !match.completed && match.competitionType !== "friendly")) {
+      return "weekly recap archive contains an incomplete competitive match";
+    }
+    const eligible = matches.filter(match => match.completed && match.competitionType !== "friendly");
+    const eligibleIds = new Set(eligible.map(match => match.id));
+    if (eligible.length !== rawIds.length || rawIds.some(id => !eligibleIds.has(id))) {
+      return "weekly recap does not match the complete competitive archive interval";
+    }
+    if (eligible.some(match => completionTimestampEvidence(match, policy) === "unverified")) {
+      return "weekly recap completion timestamps are not verified";
+    }
+    const pending = await this.repository.listPendingMatches();
+    if (pending.some(match => {
+      const at = Date.parse(match.completedAt);
+      return Number.isFinite(at) && at >= startAt && at < endAt;
+    })) {
+      return "weekly recap archive contains a match still pending processing";
+    }
+    const context = buildGenerationContext({
+      event,
+      clubName: this.options.clubName ?? "Fr3sh FC",
+      matches: eligible,
+      timestampPolicy: policy
+    });
+    if (!context.facts.verified) return context.facts.unverifiedReason ?? "weekly recap facts are unverified";
+    const dateLabel = formatRecapDateRange(start, new Date(endAt - 1).toISOString(), this.options.timezone ?? "America/Chicago");
+    if (event.data.recapDateLabel !== dateLabel
+      || text !== new TemplateGenerator().generateWithClaims(event)) return "weekly recap copy or dates are not reproducible";
+    return undefined;
   }
 
   /** The graphic is required (text fallback disabled): nothing is published, the item is retried or failed. */

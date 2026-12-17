@@ -3,10 +3,10 @@ import type { DetectedEvent, Match } from "../types/index.js";
 import { hasMediaScope, type OAuthTokenManager } from "../twitter/oauth.js";
 import { MediaUploadError, type MediaFailureKind, type XMediaUploader } from "../twitter/media.js";
 import { normalizeDivision } from "../divisions/divisions.js";
-import { divisionMovementAltText, matchResultAltText, sessionRecapAltText } from "./alt-text.js";
+import { divisionMovementAltText, matchResultAltText, sessionRecapAltText, weeklyRecapAltText } from "./alt-text.js";
 import { DIVISION_GRAPHIC_EVENT_TYPES, divisionGraphicTransition } from "./division-eligibility.js";
 import type { GraphicsService } from "./graphics.service.js";
-import type { SessionRecapGraphicInput } from "./types.js";
+import type { RecapGraphicInput, SessionRecapGraphicInput, WeeklyRecapGraphicInput } from "./types.js";
 
 export const GRAPHIC_EVENT_TYPES: ReadonlySet<string> = new Set(["MATCH_WIN", "MATCH_DRAW", "MATCH_LOSS"]);
 const SESSION_RECAP_EVENT_TYPE = "SESSION_RECAP";
@@ -43,6 +43,7 @@ export interface MatchGraphicAttachmentConfig {
   enabled: boolean;
   matchResultEnabled: boolean;
   sessionRecapEnabled?: boolean;
+  weeklyRecapEnabled?: boolean;
   timezone?: string;
   /** Division graphics default to off; each direction is enabled independently. */
   promotionEnabled?: boolean;
@@ -63,7 +64,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
   constructor(
     private readonly deps: {
       repository: Pick<BotRepository, "getMatches">;
-      graphics: Pick<GraphicsService, "renderMatch" | "renderDivisionMovement" | "renderSessionRecap">;
+      graphics: Pick<GraphicsService, "renderMatch" | "renderDivisionMovement" | "renderSessionRecap" | "renderWeeklyRecap">;
       uploader: Pick<XMediaUploader, "upload">;
       tokens: TokenSource | null;
       config: MatchGraphicAttachmentConfig;
@@ -89,13 +90,15 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     const { queueId, event } = input;
     if (!config.enabled) return { status: "not_applicable", reason: "graphics_disabled" };
     const sessionRecap = event.type === SESSION_RECAP_EVENT_TYPE;
+    const weeklyRecap = event.type === "WEEKLY_RECAP";
     const divisionEvent = DIVISION_GRAPHIC_EVENT_TYPES.has(event.type);
-    if (!sessionRecap && !divisionEvent && !GRAPHIC_EVENT_TYPES.has(event.type)) return { status: "not_applicable", reason: "unsupported_event_type" };
+    if (!sessionRecap && !weeklyRecap && !divisionEvent && !GRAPHIC_EVENT_TYPES.has(event.type)) return { status: "not_applicable", reason: "unsupported_event_type" };
     if (sessionRecap && !config.sessionRecapEnabled) return { status: "not_applicable", reason: "session_recap_graphics_disabled" };
+    if (weeklyRecap && !config.weeklyRecapEnabled) return { status: "not_applicable", reason: "weekly_recap_graphics_disabled" };
     if (divisionEvent) {
       const enabled = event.type === "CLUB_PROMOTION" ? config.promotionEnabled : config.relegationEnabled;
       if (!enabled) return { status: "not_applicable", reason: "division_graphics_disabled" };
-    } else if (!sessionRecap && !config.matchResultEnabled) {
+    } else if (!sessionRecap && !weeklyRecap && !config.matchResultEnabled) {
       return { status: "not_applicable", reason: "match_result_graphics_disabled" };
     }
     if (!config.live) return { status: "not_applicable", reason: "publishing_not_live" };
@@ -112,12 +115,18 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     this.uploads.delete(queueId);
 
     let matchForGraphic: Match | undefined;
-    let recapForGraphic: SessionRecapGraphicInput | undefined;
+    let recapForGraphic: RecapGraphicInput | undefined;
     if (sessionRecap) {
       try {
         recapForGraphic = sessionRecapInput(event, config.timezone ?? "America/Chicago");
       } catch {
         return this.fail(queueId, "render", "Finalized session recap data is incomplete or inconsistent.", true);
+      }
+    } else if (weeklyRecap) {
+      try {
+        recapForGraphic = weeklyRecapInput(event, config.timezone ?? "America/Chicago");
+      } catch {
+        return this.fail(queueId, "render", "Finalized weekly recap data is incomplete or inconsistent.", true);
       }
     } else if (!transition) {
       const match = await this.lookupMatch(event);
@@ -131,6 +140,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     logger?.info({ queueId, eventId: event.id }, "Graphic rendering started");
     const rendered = transition ? await this.renderDivision(transition)
       : sessionRecap ? await this.renderSessionRecap(recapForGraphic!)
+        : weeklyRecap ? await this.renderWeeklyRecap(recapForGraphic as WeeklyRecapGraphicInput)
         : await this.render(matchForGraphic!);
     if ("failure" in rendered) {
       return rendered.skip
@@ -141,6 +151,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     const altText = transition
       ? divisionMovementAltText({ direction: transition.direction, previousName: transition.previous.name, newName: transition.next.name }, config.clubName)
       : sessionRecap ? sessionRecapAltText(recapForGraphic!)
+        : weeklyRecap ? weeklyRecapAltText(recapForGraphic as WeeklyRecapGraphicInput)
         : matchResultAltText(matchForGraphic!, config.clubName);
     try {
       const uploaded = await this.upload(rendered.image, altText);
@@ -238,6 +249,17 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     }
   }
 
+  private async renderWeeklyRecap(input: WeeklyRecapGraphicInput): Promise<{ image: Buffer } | { failure: string; skip?: boolean }> {
+    const started = Date.now();
+    try {
+      const image = await this.deps.graphics.renderWeeklyRecap(input);
+      this.deps.logger?.info({ durationMs: Date.now() - started, bytes: image.length }, "Weekly recap graphic rendered");
+      return { image };
+    } catch {
+      return { failure: "Weekly recap graphic rendering failed." };
+    }
+  }
+
   private async upload(image: Buffer, altText: string) {
     const { tokens, uploader } = this.deps;
     let accessToken = await tokens!.getAccessToken();
@@ -288,6 +310,41 @@ function sessionRecapInput(event: DetectedEvent, timezone: string): SessionRecap
       && Number.isFinite(observationBoundary) && observedAt === observationBoundary && observationBoundary >= end) {
       endingDivision = normalized;
     }
+
   }
   return { wins, draws, losses, goalsFor, goalsAgainst, matches, goalDifference, startAt, endAt, timezone, endingDivision };
+}
+
+function weeklyRecapInput(event: DetectedEvent, timezone: string): WeeklyRecapGraphicInput {
+  const recap = event.data.recap;
+  if (!recap || typeof recap !== "object" || Array.isArray(recap)) throw new Error("Missing weekly recap facts.");
+  const data = recap as Record<string, unknown>;
+  const intervalStartAt = event.data.intervalStartAt;
+  const intervalEndAt = event.data.intervalEndAt;
+  if (typeof intervalStartAt !== "string" || typeof intervalEndAt !== "string") throw new Error("Missing weekly interval bounds.");
+  const start = Date.parse(intervalStartAt);
+  const end = Date.parse(intervalEndAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) throw new Error("Invalid weekly interval bounds.");
+  const number = (key: string): number => {
+    const value = data[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`Invalid weekly recap ${key}.`);
+    return value;
+  };
+  const wins = number("wins");
+  const draws = number("draws");
+  const losses = number("losses");
+  const goalsFor = number("goalsFor");
+  const goalsAgainst = number("goalsAgainst");
+  const matches = number("matches");
+  const goalDifference = goalsFor - goalsAgainst;
+  if (matches !== wins + draws + losses || data.goalDifference !== undefined && data.goalDifference !== goalDifference) {
+    throw new Error("Weekly recap totals are inconsistent.");
+  }
+  return {
+    period: "weekly",
+    wins, draws, losses, goalsFor, goalsAgainst, matches, goalDifference,
+    startAt: intervalStartAt,
+    endAt: new Date(end - 1).toISOString(),
+    timezone
+  };
 }

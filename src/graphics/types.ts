@@ -30,7 +30,7 @@ export interface DivisionMovementRenderOptions {
   assets?: Partial<GraphicAssetPaths> & { divisions?: string };
 }
 
-export interface SessionRecapGraphicInput {
+interface RecapGraphicStats {
   wins: number;
   draws: number;
   losses: number;
@@ -41,5 +41,15 @@ export interface SessionRecapGraphicInput {
   startAt: string;
   endAt: string;
   timezone: string;
+}
+
+export interface SessionRecapGraphicInput extends RecapGraphicStats {
   endingDivision?: NormalizedDivision;
 }
+
+export interface WeeklyRecapGraphicInput extends RecapGraphicStats {
+  period: "weekly";
+  endingDivision?: NormalizedDivision;
+}
+
+export type RecapGraphicInput = SessionRecapGraphicInput | WeeklyRecapGraphicInput;

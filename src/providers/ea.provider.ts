@@ -335,7 +335,9 @@ export class EaProvider implements ClubsProvider {
     const result = clubScore > opponentScore ? "win" : clubScore < opponentScore ? "loss" : "draw";
     return {
       id: String(raw.matchId),
+      matchSource: "ea",
       completedAt: new Date(timestamp * 1000).toISOString(),
+      completedAtVerified: false,
       opponentName: typeof details?.name === "string" ? details.name : "Unknown opponent",
       opponentId,
       clubScore,

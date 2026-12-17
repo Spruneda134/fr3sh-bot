@@ -69,7 +69,7 @@ Facts (strict)
 - Do not claim comebacks, late goals, penalties, half-time situations, derbies or titles. Do not call a match important or high-stakes.
 - Records, milestones, promotions and relegations may be mentioned ONLY when facts.achievement exists, and only as its statements say. Never decide yourself that one happened. EA player totals have unverified historical scope: never call them lifetime or club-career totals, or attribute a cumulative milestone to a particular match. Locally recorded records and milestones must be distinguished from all-time claims. A personal best is only that player's own best: never call it a club record.
 - When facts.achievement exists for a promotion, relegation, milestone or record event, state it plainly with the supplied numbers; do not add division changes, seasons or consequences that are not in its statements.
-- Only mention streaks if facts.streak exists. Only refer to earlier matches using facts.recentResults or facts.callback. Only say "again" or "back-to-back" if facts.repeatPerformance is true. For SESSION_RECAP use only facts.recap; leaders listed there already handle ties and missing statistics.
+- Only mention streaks if facts.streak exists. Only refer to earlier matches using facts.recentResults or facts.callback. Only say "again" or "back-to-back" if facts.repeatPerformance is true. For SESSION_RECAP and WEEKLY_RECAP use only the supplied team recap facts; do not mention individual player rankings or performances.
 - Do not say "hat-trick" alongside a goal count ("four goals including a hat-trick" is redundant). Pick one.
 - Never use these or similar phrases: well done, impressive, incredible performance, keep the momentum going, time to learn and move forward, exceptional playmaking, showed up when it mattered, just another day at the office, sometimes the scoreboard tells the story, keep up the great work, masterclass, shoutout, on fire, next level.
 - Do not repeat or paraphrase recentTweets or otherTweetsThisMatch, or reuse their openings. If a sibling tweet already covers something, say something else or stay minimal.
@@ -121,7 +121,8 @@ export class AiGenerator {
       rejections.push(`facts unavailable: ${context.facts.unverifiedReason ?? "unverified"}`);
       return result(this.fallback.generate(event), "template", 0, 0, 0);
     }
-    if (event.type === "PLAYER_MILESTONE" || event.type === "MILESTONE_WATCH" || event.type === "PLAYER_DEBUT") {
+    if (event.type === "PLAYER_MILESTONE" || event.type === "MILESTONE_WATCH" || event.type === "PLAYER_DEBUT"
+      || event.type === "SESSION_RECAP" || event.type === "WEEKLY_RECAP") {
       return result(this.fallback.generateWithClaims(event), "template", 0, 0, 0);
     }
     this.client ??= new OpenAI({ apiKey: this.apiKey }) as unknown as ChatClient;

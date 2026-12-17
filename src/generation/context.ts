@@ -1,6 +1,7 @@
 import type { DetectedEvent, Match } from "../types/index.js";
 import { buildFactSheet, type FactSheet } from "./facts.js";
 import type { EaMemberState, StoredSnapshot } from "../database/repository.js";
+import type { MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
 
 export interface RecentMatchSummary {
   opponent: string;
@@ -45,6 +46,7 @@ export interface ContextInput {
   /** Every known match, in any order. */
   matches: Match[];
   currentDivision?: number;
+  timestampPolicy?: MatchTimestampPolicy;
   recentTweets?: string[];
   otherTweetsThisMatch?: string[];
   historical?: {
@@ -56,7 +58,7 @@ export interface ContextInput {
   };
 }
 
-const PROFESSIONAL_TYPES = new Set(["WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK", "SESSION_RECAP", "PERFECT_RATING", "EXTRAORDINARY_GOALSCORING", "EXTRAORDINARY_GOALKEEPING", "FIVE_GOAL_PERFORMANCE", "CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE", "MILESTONE_WATCH"]);
+const PROFESSIONAL_TYPES = new Set(["WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK", "SESSION_RECAP", "WEEKLY_RECAP", "PERFECT_RATING", "EXTRAORDINARY_GOALSCORING", "EXTRAORDINARY_GOALKEEPING", "FIVE_GOAL_PERFORMANCE", "CLUB_PROMOTION", "CLUB_RELEGATION", "CLUB_BEST_DIVISION", "CLUB_MILESTONE", "RECORD_BROKEN", "PLAYER_MILESTONE", "MILESTONE_WATCH"]);
 const PLAYER_TYPES = new Set(["HAT_TRICK", "EXCEPTIONAL_PLAYMAKING", "EXCEPTIONAL_ATTACK", "EXCEPTIONAL_RATING", "EXCEPTIONAL_PASSING", "GOALKEEPING", ...PROFESSIONAL_TYPES]);
 
 function hash(text: string): number {
@@ -88,7 +90,7 @@ export function chooseStyle(event: DetectedEvent, match?: Match): GenerationStyl
   const bucket = (h >>> 3) % 100;
 
   if (match?.competitionType === "playoff") return { tone: "professional and spirited, without inventing stakes or placement", humor: "none", format: "playoff match announcement" };
-  if (event.type === "SESSION_RECAP") return { tone: "professional statistical summary", humor: "none", format: "compact recap" };
+  if (event.type === "SESSION_RECAP" || event.type === "WEEKLY_RECAP") return { tone: "professional statistical summary", humor: "none", format: "compact recap" };
   if (PROFESSIONAL_TYPES.has(event.type)) return { tone: "professional, celebrating a major achievement", humor: "none", format: "announcement" };
   if (PLAYER_TYPES.has(event.type)) return { tone: "celebratory and supportive of the player", humor: bucket < 35 ? "light" : "none", format };
   if (event.type === "MATCH_WIN") {
@@ -146,6 +148,7 @@ function playerForm(matches: Match[]): PlayerFormSummary[] {
 
 export function buildGenerationContext(input: ContextInput): GenerationContext {
   const { event } = input;
+  const teamRecap = event.type === "SESSION_RECAP" || event.type === "WEEKLY_RECAP";
   const competitive = input.matches
     .filter(m => m.completed && m.competitionType !== "friendly")
     .sort((a, b) => b.completedAt.localeCompare(a.completedAt));
@@ -161,10 +164,10 @@ export function buildGenerationContext(input: ContextInput): GenerationContext {
     recentMatches: previous.map(summarize),
     form: recent.length > 0 ? recent.map(m => m.result === "win" ? "W" : m.result === "loss" ? "L" : "D").join(" ") : undefined,
     confirmedStreak: confirmedStreak(history),
-    recentPlayerPerformances: playerForm(recent),
-    facts: buildFactSheet({ event, clubName: input.clubName, matches: input.matches, currentDivision: input.currentDivision }),
-    recentTweets: (input.recentTweets ?? []).slice(0, 8),
-    otherTweetsThisMatch: input.otherTweetsThisMatch ?? [],
+    recentPlayerPerformances: teamRecap ? [] : playerForm(recent),
+    facts: buildFactSheet({ event, clubName: input.clubName, matches: input.matches, currentDivision: input.currentDivision, timestampPolicy: input.timestampPolicy }),
+    recentTweets: teamRecap ? [] : (input.recentTweets ?? []).slice(0, 8),
+    otherTweetsThisMatch: teamRecap ? [] : input.otherTweetsThisMatch ?? [],
     style: chooseStyle(event, current)
   };
   if (context.facts.verified && input.historical) {

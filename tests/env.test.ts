@@ -36,4 +36,12 @@ describe("environment configuration", () => {
       expect(() => loadEnv({ DIVISION_TRANSITION_VERIFICATION_MINUTES: value })).toThrow();
     }
   });
+
+  it("defaults timestamp semantics and legacy provenance to unverified and validates opt-ins", () => {
+    expect(loadEnv({})).toMatchObject({ EA_MATCH_TIMESTAMP_SEMANTICS: "unverified", LEGACY_MATCH_SOURCE: "unknown", WEEKLY_MIN_RATED_APPEARANCES: 5 });
+    expect(loadEnv({ EA_MATCH_TIMESTAMP_SEMANTICS: "completion", LEGACY_MATCH_SOURCE: "ea" }))
+      .toMatchObject({ EA_MATCH_TIMESTAMP_SEMANTICS: "completion", LEGACY_MATCH_SOURCE: "ea" });
+    expect(() => loadEnv({ EA_MATCH_TIMESTAMP_SEMANTICS: "start" })).toThrow();
+    expect(() => loadEnv({ LEGACY_MATCH_SOURCE: "json" })).toThrow();
+  });
 });

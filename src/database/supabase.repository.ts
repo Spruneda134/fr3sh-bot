@@ -1,4 +1,5 @@
 import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
+import type { MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
 import {
   BaselineRequiredError,
   RepositoryError,
@@ -13,6 +14,7 @@ import {
   type DivisionDiagnostics,
   type DivisionObservation,
   type DivisionFinalization,
+  type EventWithText,
   type FailTweetInput,
   type GraphicDecision,
   type PersistedState,
@@ -26,7 +28,8 @@ import {
   type RunRecord,
   type StatePatch,
   type StoredSnapshot,
-  type SyncState
+  type SyncState,
+  type WeeklyReportRun
 } from "./repository.js";
 
 export interface RpcClient {
@@ -134,6 +137,40 @@ export class SupabaseRepository implements BotRepository {
   async enqueueEvent(event: DetectedEvent, text: string, options: { sessionId?: string; ttlMinutes?: number } = {}) {
     const data = await this.call<Json>("bot_enqueue_event", { event, text, session_id: options.sessionId, ttl_minutes: options.ttlMinutes });
     return Boolean(data.queued);
+  }
+
+  async enqueueEventPair(
+    events: Array<{ event: EventWithText; text: string }>,
+    options: { sessionId?: string; ttlMinutes?: number; weeklyReport?: WeeklyReportRun } = {}
+  ): Promise<number> {
+    if (events.length < 1 || events.length > 2
+      || (events[1] && events[1].event.dependsOnEventId !== events[0]!.event.id)) {
+      throw new Error("An event pair must contain a primary event and an optional dependent event.");
+    }
+    const data = await this.call<Json>("bot_enqueue_event_pair", {
+      events: events.map(({ event, text }) => ({ ...event, text })),
+      session_id: options.sessionId,
+      ttl_minutes: options.ttlMinutes,
+      weekly_report: options.weeklyReport
+    });
+    const queued = Number(data.queued);
+    if (!Number.isSafeInteger(queued) || queued < 0 || queued > events.length) {
+      throw new RepositoryError("Event pair enqueue returned an invalid queue count.", "bot_enqueue_event_pair");
+    }
+    return queued;
+  }
+
+  async getWeeklyReport(weekKey: string): Promise<WeeklyReportRun | null> {
+    const data = await this.call<Json>("bot_get_weekly_report", { week_key: weekKey });
+    if (data.exists === false) return null;
+    if (data.exists !== true || !data.report || typeof data.report !== "object") {
+      throw new RepositoryError("Weekly report lookup returned an invalid response.", "bot_get_weekly_report");
+    }
+    return data.report as unknown as WeeklyReportRun;
+  }
+
+  async saveWeeklyReport(report: WeeklyReportRun): Promise<void> {
+    await this.call("bot_save_weekly_report", { report });
   }
 
   async hasEvent(eventId: string) {
@@ -303,6 +340,26 @@ export class SupabaseRepository implements BotRepository {
     return (await this.call<Json[]>("bot_get_matches_between", { start, end })).map(deserializeMatch);
   }
 
+  async getMatchesInInterval(startInclusive: string, endExclusive: string, offset: number, limit: number) {
+    const data = await this.call<{ matches: Json[]; hasMore: boolean }>("bot_get_matches_interval", {
+      start: startInclusive, end: endExclusive, offset, limit
+    });
+    if (!Array.isArray(data.matches) || typeof data.hasMore !== "boolean") {
+      throw new RepositoryError("Match interval query returned an invalid response.", "bot_get_matches_interval");
+    }
+    return { matches: data.matches.map(deserializeMatch), hasMore: data.hasMore };
+  }
+
+  async hasUnverifiedCompetitiveMatchesObservedSince(start: string, policy?: MatchTimestampPolicy): Promise<boolean> {
+    const data = await this.call<{ ambiguous: boolean }>("bot_has_unverified_matches_since", {
+      start, ea_semantics: policy?.eaSemantics ?? "unverified", legacy_source: policy?.legacySource ?? "unknown"
+    });
+    if (typeof data.ambiguous !== "boolean") {
+      throw new RepositoryError("Match observation query returned an invalid response.", "bot_has_unverified_matches_since");
+    }
+    return data.ambiguous;
+  }
+
   async getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }) {
     return this.call<Json>("bot_status", options ? {
       day_start: options.dayStart, max_per_day: options.maxPerDay, result_reserve: options.resultReserve,
@@ -319,7 +376,15 @@ export class SupabaseRepository implements BotRepository {
 
 function serializeMatch(match: Match): Json {
   // Undefined statistics are dropped by JSON serialisation, so they reach the database as NULL, never 0.
-  return { ...match, raw: {} };
+  const raw = match.raw && typeof match.raw === "object" && !Array.isArray(match.raw)
+    ? Object.fromEntries(Object.entries(match.raw)) : {};
+  const timestamp = match.matchSource === "ea" && (typeof raw.timestamp === "string" || typeof raw.timestamp === "number")
+    ? raw.timestamp : undefined;
+  return { ...match, raw: {
+    completedAtVerified: match.completedAtVerified === true,
+    ...(match.matchSource ? { matchSource: match.matchSource } : {}),
+    ...(timestamp !== undefined ? { eaTimestamp: timestamp } : {})
+  } };
 }
 
 function deserializeMatch(row: Json): Match {

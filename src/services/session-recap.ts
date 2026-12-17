@@ -1,5 +1,3 @@
-import { defaultPerformanceConfig, type PerformanceConfig } from "../config/performance.js";
-import { detectPlayerAchievements } from "../events/event-engine.js";
 import type { GamingSession, Match } from "../types/index.js";
 import type { DivisionObservation, PendingDivisionTransition } from "../database/repository.js";
 import { normalizeDivision } from "../divisions/divisions.js";
@@ -42,11 +40,6 @@ export function sessionEndingDivisionObservation(
   return { rawDivision: latest.rawDivision, source: latest.source, observedAt: latest.observedAt };
 }
 
-export interface RecapLeader {
-  usernames: string[];
-  value: number;
-}
-
 export interface RecapSummary {
   matches: number;
   wins: number;
@@ -54,71 +47,20 @@ export interface RecapSummary {
   losses: number;
   goalsFor: number;
   goalsAgainst: number;
-  /** Present only when goals are reported for every appearance in the session; ties list every player. */
-  topScorers?: RecapLeader;
-  topAssisters?: RecapLeader;
-  /** Average rating over rated appearances; only players with enough appearances, all of them rated. */
-  bestAverageRating?: RecapLeader;
-  exceptionalPerformances: Array<{ username: string; scoreline: string; achievements: string[] }>;
   /** Only when the snapshots reliably place the change inside the session. */
   promotions?: number;
   relegations?: number;
 }
 
-interface Tally {
-  username: string;
-  appearances: number;
-  goals: number;
-  goalsKnown: boolean;
-  assists: number;
-  assistsKnown: boolean;
-  ratingSum: number;
-  ratingCount: number;
-}
-
-function leader(entries: Array<{ username: string; value: number }>): RecapLeader | undefined {
-  if (entries.length === 0) return undefined;
-  const best = Math.max(...entries.map(e => e.value));
-  if (!(best > 0)) return undefined;
-  return { usernames: entries.filter(e => e.value === best).map(e => e.username).sort((a, b) => a.localeCompare(b)), value: best };
-}
-
-/** Deterministic, fully derived from stored matches; missing statistics are never treated as zero. */
-export function summarizeSession(matches: Match[], config: PerformanceConfig = defaultPerformanceConfig): RecapSummary {
-  const tallies = new Map<string, Tally>();
-  const exceptional: RecapSummary["exceptionalPerformances"] = [];
-  for (const match of matches) {
-    for (const p of match.playerStats) {
-      const t = tallies.get(p.playerId) ?? { username: p.username, appearances: 0, goals: 0, goalsKnown: true, assists: 0, assistsKnown: true, ratingSum: 0, ratingCount: 0 };
-      t.appearances++;
-      if (p.goals === undefined) t.goalsKnown = false; else t.goals += p.goals;
-      if (p.assists === undefined) t.assistsKnown = false; else t.assists += p.assists;
-      if (p.rating !== undefined) { t.ratingSum += p.rating; t.ratingCount++; }
-      tallies.set(p.playerId, t);
-      const achievements = detectPlayerAchievements(p, config);
-      if (achievements.length > 0) exceptional.push({ username: p.username, scoreline: `${match.clubScore}–${match.opponentScore}`, achievements });
-    }
-  }
-  const all = [...tallies.values()];
-  const goalsComplete = all.length > 0 && all.every(t => t.goalsKnown);
-  const assistsComplete = all.length > 0 && all.every(t => t.assistsKnown);
-  const ratable = all.filter(t => t.appearances >= config.recap.minRatedAppearances && t.ratingCount === t.appearances);
-  let bestAverageRating: RecapLeader | undefined;
-  if (ratable.length > 0) {
-    const averages = ratable.map(t => ({ username: t.username, value: Math.round((t.ratingSum / t.ratingCount) * 10) / 10 }));
-    bestAverageRating = leader(averages);
-  }
+/** Deterministic team-only totals derived from stored session matches. */
+export function summarizeSession(matches: Match[]): RecapSummary {
   return {
     matches: matches.length,
     wins: matches.filter(m => m.result === "win").length,
     draws: matches.filter(m => m.result === "draw").length,
     losses: matches.filter(m => m.result === "loss").length,
     goalsFor: matches.reduce((sum, m) => sum + m.clubScore, 0),
-    goalsAgainst: matches.reduce((sum, m) => sum + m.opponentScore, 0),
-    topScorers: goalsComplete ? leader(all.map(t => ({ username: t.username, value: t.goals }))) : undefined,
-    topAssisters: assistsComplete ? leader(all.map(t => ({ username: t.username, value: t.assists }))) : undefined,
-    bestAverageRating,
-    exceptionalPerformances: exceptional.slice(0, config.recap.maxExceptionalPerformances)
+    goalsAgainst: matches.reduce((sum, m) => sum + m.opponentScore, 0)
   };
 }
 

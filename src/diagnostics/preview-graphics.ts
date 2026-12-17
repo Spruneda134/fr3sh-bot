@@ -6,7 +6,7 @@ import { GraphicsService, matchResultGraphicEvent } from "../graphics/graphics.s
 import { normalizeDivision, type TransitionDirection } from "../divisions/divisions.js";
 import { renderDivisionMovementGraphic } from "../graphics/templates/division-movement.js";
 import { renderSessionRecapGraphic } from "../graphics/templates/session-recap.js";
-import type { SessionRecapGraphicInput } from "../graphics/types.js";
+import type { SessionRecapGraphicInput, WeeklyRecapGraphicInput } from "../graphics/types.js";
 
 const OUTPUT_DIRECTORY = fileURLToPath(new URL("../../output/graphics/", import.meta.url));
 
@@ -191,6 +191,41 @@ export async function writeSessionPreviews(): Promise<string[]> {
   for (const fixture of [...sessionPreviewFixtures(), ...divisionBadgePreviewFixtures()]) {
     const image = await renderSessionRecapGraphic(fixture.input);
     const outputPath = path.join(OUTPUT_DIRECTORY, `fixture-session-${filenamePart(fixture.id)}.png`);
+    await writeFile(outputPath, image);
+    paths.push(outputPath);
+  }
+  return paths;
+}
+
+export function weeklyRecapPreviewFixtures(): Array<{ id: string; input: WeeklyRecapGraphicInput }> {
+  const base: WeeklyRecapGraphicInput = {
+    period: "weekly", wins: 9, draws: 3, losses: 2, goalsFor: 38, goalsAgainst: 19, matches: 14, goalDifference: 19,
+    startAt: "2026-12-07T06:00:00.000Z", endAt: "2026-12-14T05:59:59.999Z", timezone: "America/Chicago"
+  };
+  const fixture = (id: string, changes: Partial<WeeklyRecapGraphicInput> = {}) => ({ id: `weekly-${id}`, input: { ...base, ...changes } });
+  return [
+    fixture("standard"),
+    fixture("winning", { wins: 10, draws: 1, losses: 1, matches: 12 }),
+    fixture("losing", { wins: 1, draws: 2, losses: 8, matches: 11, goalsFor: 12, goalsAgainst: 25, goalDifference: -13 }),
+    fixture("balanced", { wins: 4, draws: 4, losses: 4, matches: 12 }),
+    fixture("draw-heavy", { wins: 1, draws: 9, losses: 1, matches: 11 }),
+    fixture("large-statistics", { wins: 40, draws: 30, losses: 30, matches: 100, goalsFor: 240, goalsAgainst: 180, goalDifference: 60 }),
+    fixture("negative-difference", { goalsFor: 10, goalsAgainst: 20, goalDifference: -10 }),
+    fixture("zero-difference", { goalsFor: 20, goalsAgainst: 20, goalDifference: 0 }),
+    fixture("elite", { endingDivision: normalizeDivision(1) }),
+    fixture("numbered-division", { endingDivision: normalizeDivision(3) }),
+    fixture("unknown-division"),
+    fixture("cross-month", { startAt: "2026-01-26T06:00:00.000Z", endAt: "2026-02-02T05:59:59.999Z" }),
+    fixture("cross-year", { startAt: "2026-12-28T06:00:00.000Z", endAt: "2027-01-04T05:59:59.999Z" })
+  ];
+}
+
+export async function writeWeeklyPreviews(): Promise<string[]> {
+  await mkdir(OUTPUT_DIRECTORY, { recursive: true });
+  const paths: string[] = [];
+  for (const fixture of weeklyRecapPreviewFixtures()) {
+    const image = await renderSessionRecapGraphic(fixture.input);
+    const outputPath = path.join(OUTPUT_DIRECTORY, `fixture-${filenamePart(fixture.id)}.png`);
     await writeFile(outputPath, image);
     paths.push(outputPath);
   }

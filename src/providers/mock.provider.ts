@@ -15,6 +15,6 @@ export class MockProvider implements ClubsProvider {
   }
 
   async getRecentMatches() {
-    return [...this.matches];
+    return this.matches.map(match => ({ ...match, matchSource: "mock" as const }));
   }
 }

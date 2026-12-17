@@ -1,0 +1,226 @@
+import type { BotRepository, EventWithText, SyncState, WeeklyReportRun } from "../database/repository.js";
+import type { Env } from "../config/env.js";
+import { AiGenerator } from "../generation/ai.generator.js";
+import { buildGenerationContext } from "../generation/context.js";
+import { summarizeSession } from "../services/session-recap.js";
+import { aggregatePlayerStandouts, formatPlayerStandouts } from "../services/player-standouts.js";
+import {
+  intervalsOverlapHalfOpen,
+  weeklyReportWindowForNow,
+  type WeeklyReportWindow
+} from "../services/weekly-calendar.js";
+import { characterOverrides, publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
+import { validateTweet } from "../generation/template.generator.js";
+import { formatRecapDateRange } from "../services/recap-dates.js";
+import { completionTimestampEvidence, type MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
+import type { Match } from "../types/index.js";
+
+export interface WeeklyRecapOutcome {
+  status: "disabled" | "not_due" | "already_processed" | "withheld" | "queued" | "overlapping";
+  weekKey?: string;
+  reason?: string;
+  matchCount?: number;
+}
+
+export interface WeeklyRecapLogger {
+  info(fields: Record<string, unknown>, message: string): void;
+  warn(fields: Record<string, unknown>, message: string): void;
+}
+
+function intervalMatches(match: Match, window: WeeklyReportWindow): boolean {
+  const at = Date.parse(match.completedAt);
+  return Number.isFinite(at) && at >= Date.parse(window.startAt) && at < Date.parse(window.endAt);
+}
+
+function coverageProblem(
+  sync: SyncState,
+  baselineAt: string | undefined,
+  pending: Match[],
+  matches: Match[],
+  window: WeeklyReportWindow,
+  now: Date,
+  env: Env
+): string | undefined {
+  const start = Date.parse(window.startAt);
+  const end = Date.parse(window.endAt);
+  const baseline = baselineAt ? Date.parse(baselineAt) : NaN;
+  const full = sync.lastFullAt ? Date.parse(sync.lastFullAt) : NaN;
+  const latestMatchesSync = sync.lastMatchAt ? Date.parse(sync.lastMatchAt) : NaN;
+  if (!Number.isFinite(baseline) || baseline > start) return "match archive baseline does not cover the full reporting interval";
+  if (!Number.isFinite(full) || full < end || full > now.getTime()
+    || now.getTime() - full > env.RECONCILIATION_INTERVAL_HOURS * 3_600_000) {
+    return "a current full reconciliation after the reporting interval is unavailable";
+  }
+  if (!Number.isFinite(latestMatchesSync) || latestMatchesSync < end || sync.lastMatchAt !== sync.lastClubAt) {
+    return "match history was not synchronized with the latest club snapshot";
+  }
+  if (sync.consecutiveFailures > 0 || sync.matchError || sync.clubError || sync.pollError
+    || sync.warnings?.length || sync.clubWarnings?.length || sync.discrepancies.length > 0 || sync.candidate) {
+    return "synchronization has unresolved failures or discrepancies";
+  }
+  if (sync.gaps.some(gap => intervalsOverlapHalfOpen(gap.startAt, gap.endAt, window.startAt, window.endAt))) {
+    return "a recorded coverage gap overlaps the reporting interval";
+  }
+  const pendingInInterval = pending.some(match => intervalMatches(match, window));
+  if (pendingInInterval) return "one or more reporting-interval matches are still being processed";
+  if (matches.some(match => !match.completed && match.competitionType !== "friendly")) {
+    return "one or more competitive archive records in the reporting interval are incomplete";
+  }
+  const competitiveMatches = matches.filter(match => match.completed && match.competitionType !== "friendly");
+  const policy: MatchTimestampPolicy = { eaSemantics: env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: env.LEGACY_MATCH_SOURCE };
+  if (competitiveMatches.some(match => completionTimestampEvidence(match, policy) === "unverified")) {
+    return "match completion timestamps lack verified or operator-confirmed evidence";
+  }
+  return undefined;
+}
+
+function reportState(
+  window: WeeklyReportWindow,
+  status: WeeklyReportRun["status"],
+  reason: string | undefined,
+  matches: Match[],
+  now: Date
+): WeeklyReportRun {
+  return {
+    weekKey: window.weekKey,
+    intervalStartAt: window.startAt,
+    intervalEndAt: window.endAt,
+    scheduledAt: window.scheduledAt,
+    status,
+    reason,
+    matchCount: matches.length,
+    matchIds: matches.map(match => match.id),
+    lastCheckedAt: now.toISOString()
+  };
+}
+
+export class WeeklyRecapJob {
+  private running = false;
+
+  constructor(
+    private readonly repository: BotRepository,
+    private readonly env: Env,
+    private readonly generator: AiGenerator,
+    private readonly logger?: WeeklyRecapLogger
+  ) {}
+
+  async run(now = new Date()): Promise<WeeklyRecapOutcome> {
+    if (!this.env.POST_WEEKLY_RECAPS) return { status: "disabled" };
+    if (this.running) return { status: "overlapping" };
+    const window = weeklyReportWindowForNow(now, this.env.TIMEZONE, this.env.WEEKLY_RECAP_POST_TIME);
+    if (!window) return { status: "not_due" };
+    this.running = true;
+    try {
+      const timestampPolicy: MatchTimestampPolicy = {
+        eaSemantics: this.env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: this.env.LEGACY_MATCH_SOURCE
+      };
+      const previous = await this.repository.getWeeklyReport(window.weekKey);
+      if (previous?.status === "queued" || previous?.status === "skipped") {
+        return { status: "already_processed", weekKey: window.weekKey };
+      }
+
+      const matches: Match[] = [];
+      let offset = 0;
+      while (true) {
+        const page = await this.repository.getMatchesInInterval(window.startAt, window.endAt, offset, 500);
+        matches.push(...page.matches);
+        if (!page.hasMore) break;
+        if (page.matches.length === 0) throw new Error("Weekly match pagination reported more rows without returning any.");
+        offset += page.matches.length;
+      }
+      const eligible = matches.filter(match => match.completed && match.competitionType !== "friendly");
+      const [sync, state, pending, ambiguous] = await Promise.all([
+        this.repository.getSyncState(),
+        this.repository.getState(),
+        this.repository.listPendingMatches(),
+        this.repository.hasUnverifiedCompetitiveMatchesObservedSince(window.startAt, timestampPolicy)
+      ]);
+      const problem = ambiguous
+        ? "match completion timestamps are not verified; an observed match could belong to this reporting interval"
+        : state
+        ? coverageProblem(sync, state.baselineEstablishedAt, pending, matches, window, now, this.env)
+        : "persistent bot state and its verified archive baseline are unavailable";
+      if (problem) {
+        await this.repository.saveWeeklyReport(reportState(window, "withheld", problem, eligible, now));
+        this.logger?.warn({ weekKey: window.weekKey, matchCount: eligible.length, reason: problem }, "Weekly recap held for incomplete evidence");
+        return { status: "withheld", weekKey: window.weekKey, reason: problem, matchCount: eligible.length };
+      }
+
+      if (eligible.length < this.env.MIN_MATCHES_FOR_WEEKLY_RECAP) {
+        const reason = `only ${eligible.length} eligible matches are archived; ${this.env.MIN_MATCHES_FOR_WEEKLY_RECAP} required`;
+        await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
+        return { status: "withheld", weekKey: window.weekKey, reason, matchCount: eligible.length };
+      }
+
+      const recap = summarizeSession(eligible);
+      const recapDateLabel = formatRecapDateRange(window.startAt, window.displayEndAt, this.env.TIMEZONE);
+      const event: EventWithText = {
+        id: `weekly-recap:${window.weekKey}`,
+        type: "WEEKLY_RECAP",
+        priority: 5,
+        data: {
+          matchIds: eligible.map(match => match.id),
+          matches: recap.matches,
+          wins: recap.wins,
+          draws: recap.draws,
+          losses: recap.losses,
+          goalsFor: recap.goalsFor,
+          goalsAgainst: recap.goalsAgainst,
+          recap,
+          intervalStartAt: window.startAt,
+          intervalEndAt: window.endAt,
+          weekKey: window.weekKey,
+          recapDateLabel
+        }
+      };
+      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: eligible, timestampPolicy });
+      if (!context.facts.verified) {
+        const reason = context.facts.unverifiedReason ?? "weekly recap facts could not be verified";
+        await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
+        return { status: "withheld", weekKey: window.weekKey, reason, matchCount: eligible.length };
+      }
+      const text = (await this.generator.generateDetailed(event, context)).text;
+      const memberState = await this.repository.getEaMemberState();
+      const names = publicPlayerNames(memberState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
+      const copyProblem = publicCopyProblem(text, memberState, names);
+      if (copyProblem || !validateTweet(text)) {
+        const reason = copyProblem ?? "generated weekly recap exceeds the supported tweet length";
+        await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
+        return { status: "withheld", weekKey: window.weekKey, reason, matchCount: eligible.length };
+      }
+
+      const events: Array<{ event: EventWithText; text: string }> = [{ event, text }];
+      if (this.env.POST_WEEKLY_STANDOUTS) {
+        const leaders = aggregatePlayerStandouts(eligible, names, this.env.WEEKLY_MIN_RATED_APPEARANCES);
+        if (leaders.length > 0) {
+          const standout: EventWithText = {
+            id: `weekly-standouts:${window.weekKey}`,
+            type: "WEEKLY_STANDOUTS",
+            priority: 5,
+            dependsOnEventId: event.id,
+            data: {
+              weekKey: window.weekKey,
+              matchIds: eligible.map(match => match.id),
+              intervalStartAt: window.startAt,
+              intervalEndAt: window.endAt,
+              minimumRatedAppearances: this.env.WEEKLY_MIN_RATED_APPEARANCES,
+              leaders
+            }
+          };
+          const standoutText = formatPlayerStandouts(leaders, "WEEKLY", recapDateLabel);
+          if (validateTweet(standoutText)) events.push({ event: standout, text: standoutText });
+          else this.logger?.warn({ weekKey: window.weekKey }, "Weekly standouts could not fit a complete category within the post limit");
+        }
+      }
+      const queuedReport = reportState(window, "queued", undefined, eligible, now);
+      await this.repository.enqueueEventPair(events, {
+        ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES,
+        weeklyReport: queuedReport
+      });
+      this.logger?.info({ weekKey: window.weekKey, matchCount: eligible.length, events: events.length }, "Weekly recap pair queued");
+      return { status: "queued", weekKey: window.weekKey, matchCount: eligible.length };
+    } finally {
+      this.running = false;
+    }
+  }
+}

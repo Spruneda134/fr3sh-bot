@@ -74,22 +74,18 @@ export class TemplateGenerator {
     return `${headline}\n${player}: ${detail} (${club} ${score} ${opponent}).`;
   }
 
-  private generateRecap(data: TextData, club: string): string {
+  private generateRecap(data: TextData, club: string, period: "SESSION" | "WEEKLY"): string {
     const lines = [
-      `${club.toUpperCase()} | SESSION RECAP`,
+      `${club.toUpperCase()} | ${period} RECAP`,
+      ...(typeof data.recapDateLabel === "string" ? [data.recapDateLabel, ""] : []),
       `${String(data.matches)} matches | ${String(data.wins)}W ${String(data.draws)}D ${String(data.losses)}L`,
       data.goalsAgainst !== undefined ? `${String(data.goalsFor)} scored, ${String(data.goalsAgainst)} conceded.` : `${String(data.goalsFor)} goals scored.`
     ];
-    const leader = (label: string, entry: unknown) => {
-      const l = entry as { usernames?: string[]; value?: number } | undefined;
-      return l?.usernames?.length && l.value !== undefined ? `${label}: ${l.usernames.join(", ")} (${l.value})` : undefined;
-    };
     const recap = (data.recap ?? {}) as Record<string, unknown>;
-    const extra = [leader("⚽ Top scorer", recap.topScorers), leader("🅰️ Most assists", recap.topAssisters), leader("⭐ Best average rating", recap.bestAverageRating)];
     const promotions = typeof recap.promotions === "number" ? `Promotions this session: ${recap.promotions}.` : undefined;
     const relegations = typeof recap.relegations === "number" ? `Relegations this session: ${recap.relegations}.` : undefined;
     let text = lines.join("\n");
-    for (const line of [...extra, promotions, relegations]) {
+    for (const line of [promotions, relegations]) {
       if (!line) continue;
       const next = `${text}\n${line}`;
       if (validateTweet(next)) text = next;
@@ -160,7 +156,8 @@ export class TemplateGenerator {
     }
     if (event.type === "LOSING_STREAK") return `${club} have lost ${String(data.losses)} in a row${data.competitionType === "playoff" ? " overall" : ""}.`;
     if (event.type === "UNBEATEN_STREAK") return `${club} are unbeaten in their last ${String(data.unbeaten)} matches${data.competitionType === "playoff" ? " overall" : ""}.`;
-    if (event.type === "SESSION_RECAP") return this.generateRecap(data, club);
+    if (event.type === "SESSION_RECAP") return this.generateRecap(data, club, "SESSION");
+    if (event.type === "WEEKLY_RECAP") return this.generateRecap(data, club, "WEEKLY");
     if (ACHIEVEMENT_HEADERS[event.type]) {
       const claims = parseClaims(event.data) ?? [];
       if (claims.length > 0) return `${ACHIEVEMENT_HEADERS[event.type]}\n\n${claims.map(c => describeClaim(c, club)).join("\n")}`;

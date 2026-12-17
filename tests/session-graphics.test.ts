@@ -2,13 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import sharp from "sharp";
 import { normalizeDivision } from "../src/divisions/divisions.js";
 import { sessionEndingDivisionObservation } from "../src/services/session-recap.js";
-import { divisionBadgePreviewFixtures, sessionPreviewFixtures } from "../src/diagnostics/preview-graphics.js";
+import { divisionBadgePreviewFixtures, sessionPreviewFixtures, weeklyRecapPreviewFixtures } from "../src/diagnostics/preview-graphics.js";
 import { loadDivisionBadge } from "../src/graphics/templates/division-movement.js";
 import {
   computeSessionFooterPlacement, formatSessionDateRange, loadSessionFooterBadge, renderSessionRecapGraphic,
   SESSION_RECAP_TEMPLATE_CONFIG
 } from "../src/graphics/templates/session-recap.js";
-import { sessionRecapAltText } from "../src/graphics/alt-text.js";
+import { sessionRecapAltText, weeklyRecapAltText } from "../src/graphics/alt-text.js";
 import { MatchGraphicAttachmentService } from "../src/graphics/attachment.service.js";
 import type { DivisionObservation } from "../src/database/repository.js";
 import type { DetectedEvent, Match } from "../src/types/index.js";
@@ -157,6 +157,18 @@ describe("session recap graphics", () => {
     expect(badgePreviews).toHaveLength(6);
     expect(badgePreviews.map(fixture => fixture.input.endingDivision?.key))
       .toEqual(["elite", "division1", "division2", "division3", "division4", "division5"]);
+  });
+
+  it("provides weekly visual fixtures including correctly described optional badges and calendar boundaries", async () => {
+    const fixtures = weeklyRecapPreviewFixtures();
+    expect(fixtures).toHaveLength(13);
+    const elite = fixtures.find(fixture => fixture.id === "weekly-elite")!.input;
+    const unknown = fixtures.find(fixture => fixture.id === "weekly-unknown-division")!.input;
+    expect(weeklyRecapAltText(elite)).toContain("Ending division: Elite Division.");
+    expect(weeklyRecapAltText(unknown)).not.toMatch(/division/iu);
+    expect(await sharp(await renderSessionRecapGraphic(elite)).metadata()).toMatchObject({ width: 1600, height: 1600 });
+    expect(weeklyRecapAltText(fixtures.find(fixture => fixture.id === "weekly-cross-year")!.input))
+      .toContain("DECEMBER 28, 2026–JANUARY 3, 2027");
   });
 
   it("attaches eligible recap art to one media upload and skips it when the feature flag is off", async () => {

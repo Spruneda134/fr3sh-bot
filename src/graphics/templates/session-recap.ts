@@ -4,9 +4,10 @@ import sharp from "sharp";
 import type { Font } from "fontkit";
 import { normalizeDivision } from "../../divisions/divisions.js";
 import type { NormalizedDivision } from "../../divisions/divisions.js";
-import type { SessionRecapGraphicInput } from "../types.js";
+import type { RecapGraphicInput } from "../types.js";
 import { loadDivisionBadge } from "./division-movement.js";
 import { FULL_TIME_TEMPLATE_CONFIG, loadFonts, svgTextPath, textWidth } from "./full-time.js";
+import { formatRecapDateRange } from "../../services/recap-dates.js";
 
 const ASSET_ROOT = new URL("../../assets/graphics/", import.meta.url);
 const SESSION_BACKGROUND = fileURLToPath(new URL("backgrounds/session-background.webp", ASSET_ROOT));
@@ -79,31 +80,7 @@ function assertCount(value: number, label: string): void {
 }
 
 export function formatSessionDateRange(startAt: string, endAt: string, timezone: string): string {
-  const start = Date.parse(startAt);
-  const end = Date.parse(endAt);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) {
-    throw new Error("Session recap date range is invalid.");
-  }
-  const parts = (time: number) => {
-    const formatted = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone, month: "long", day: "numeric", year: "numeric"
-    }).formatToParts(new Date(time));
-    const values = Object.fromEntries(formatted.map(part => [part.type, part.value]));
-    return { month: values.month!, day: Number(values.day), year: Number(values.year) };
-  };
-  const first = parts(start);
-  const last = parts(end);
-  const month = (value: string) => value.toLocaleUpperCase("en-US");
-  if (first.year === last.year && first.month === last.month && first.day === last.day) {
-    return `${month(first.month)} ${first.day}, ${first.year}`;
-  }
-  if (first.year === last.year && first.month === last.month) {
-    return `${month(first.month)} ${first.day}–${last.day}, ${first.year}`;
-  }
-  if (first.year === last.year) {
-    return `${month(first.month)} ${first.day}–${month(last.month)} ${last.day}, ${first.year}`;
-  }
-  return `${month(first.month)} ${first.day}, ${first.year}–${month(last.month)} ${last.day}, ${last.year}`;
+  return formatRecapDateRange(startAt, endAt, timezone).toLocaleUpperCase("en-US");
 }
 
 function fittedSize(text: string, font: Font, initial: number, minimum: number, maxWidth: number): number {
@@ -113,7 +90,7 @@ function fittedSize(text: string, font: Font, initial: number, minimum: number, 
   throw new Error("Session recap text cannot fit within the graphic.");
 }
 
-function validateInput(input: SessionRecapGraphicInput): void {
+function validateInput(input: RecapGraphicInput): void {
   for (const [label, value] of [
     ["wins", input.wins], ["draws", input.draws], ["losses", input.losses], ["goals scored", input.goalsFor],
     ["goals conceded", input.goalsAgainst], ["matches played", input.matches]
@@ -121,10 +98,12 @@ function validateInput(input: SessionRecapGraphicInput): void {
   if (!Number.isSafeInteger(input.goalDifference)) throw new Error("Session recap goal difference must be a safe integer.");
   if (input.matches !== input.wins + input.draws + input.losses) throw new Error("Session recap match counts are inconsistent.");
   if (input.goalDifference !== input.goalsFor - input.goalsAgainst) throw new Error("Session recap goal difference is inconsistent.");
-  if (input.endingDivision && !normalizeDivision(input.endingDivision)) throw new Error("Session recap ending division is unsupported.");
+  if ("endingDivision" in input && input.endingDivision && !normalizeDivision(input.endingDivision)) {
+    throw new Error("Session recap ending division is unsupported.");
+  }
 }
 
-function overlaySvg(input: SessionRecapGraphicInput, dateLabel: string, fonts: Awaited<ReturnType<typeof loadFonts>>): string {
+function overlaySvg(input: RecapGraphicInput, dateLabel: string, fonts: Awaited<ReturnType<typeof loadFonts>>): string {
   const { width, height } = SESSION_RECAP_TEMPLATE_CONFIG.canvas;
   const { layout, colors, stroke } = SESSION_RECAP_TEMPLATE_CONFIG;
   const text = (value: string, centerX: number, baseline: number, size: number, font: Font, fill: string, strokeWidth: number, letterSpacing = 0, italic = false) =>
@@ -141,7 +120,8 @@ function overlaySvg(input: SessionRecapGraphicInput, dateLabel: string, fonts: A
   const elements = [
     `<rect width="${width}" height="${height}" fill="#080606" fill-opacity="0.36"/>`,
     `<defs><linearGradient id="shade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#080606" stop-opacity="0.5"/><stop offset="0.5" stop-color="#080606" stop-opacity="0.28"/><stop offset="1" stop-color="#080606" stop-opacity="0.62"/></linearGradient></defs><rect width="${width}" height="${height}" fill="url(#shade)"/>`,
-    text("SESSION RECAP", width / 2, layout.headline.baseline, layout.headline.fontSize, fonts.display, colors.cream, stroke.headline, layout.headline.letterSpacing, true),
+    text("period" in input ? "WEEKLY RECAP" : "SESSION RECAP", width / 2, layout.headline.baseline,
+      layout.headline.fontSize, fonts.display, colors.cream, stroke.headline, layout.headline.letterSpacing, true),
     text(dateLabel, width / 2, layout.date.baseline,
       fittedSize(dateLabel, fonts.regular, layout.date.fontSize, layout.date.minFontSize, layout.date.maxWidth),
       fonts.regular, colors.cream, stroke.date),
@@ -169,12 +149,12 @@ function overlaySvg(input: SessionRecapGraphicInput, dateLabel: string, fonts: A
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${elements.join("")}</svg>`;
 }
 
-export async function renderSessionRecapGraphic(input: SessionRecapGraphicInput): Promise<Buffer> {
+export async function renderSessionRecapGraphic(input: RecapGraphicInput): Promise<Buffer> {
   validateInput(input);
   const dateLabel = formatSessionDateRange(input.startAt, input.endAt, input.timezone);
   const fonts = await loadFonts();
   const { width, height } = SESSION_RECAP_TEMPLATE_CONFIG.canvas;
-  const division = input.endingDivision ? normalizeDivision(input.endingDivision) : undefined;
+  const division = "endingDivision" in input && input.endingDivision ? normalizeDivision(input.endingDivision) : undefined;
   const badge = division ? await loadSessionFooterBadge(division) : undefined;
   const crestWidth = SESSION_RECAP_TEMPLATE_CONFIG.layout.crest.width;
   const crest = await sharp(SESSION_RECAP_TEMPLATE_CONFIG.assets.crest)

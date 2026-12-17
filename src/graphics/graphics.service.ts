@@ -4,7 +4,7 @@ import type { FullTimeGraphicRenderOptions, MatchResultGraphicEvent } from "./ty
 import { validateFullTimeMatch } from "./templates/full-time.js";
 import { renderDivisionMovementGraphic } from "./templates/division-movement.js";
 import { sessionRecapTemplate } from "./templates/session-recap.js";
-import type { DivisionMovementGraphicInput, SessionRecapGraphicInput } from "./types.js";
+import type { DivisionMovementGraphicInput, SessionRecapGraphicInput, WeeklyRecapGraphicInput } from "./types.js";
 
 export interface GraphicsServiceOptions extends FullTimeGraphicRenderOptions {
   postFriendlyMatches: boolean;
@@ -42,6 +42,10 @@ export class GraphicsService {
   }
 
   renderSessionRecap(input: Omit<SessionRecapGraphicInput, "timezone">): Promise<Buffer> {
+    return sessionRecapTemplate.render({ ...input, timezone: this.options.timezone ?? "America/Chicago" });
+  }
+
+  renderWeeklyRecap(input: Omit<WeeklyRecapGraphicInput, "timezone">): Promise<Buffer> {
     return sessionRecapTemplate.render({ ...input, timezone: this.options.timezone ?? "America/Chicago" });
   }
 

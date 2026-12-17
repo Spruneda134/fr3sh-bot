@@ -1,6 +1,6 @@
 import type { Match } from "../types/index.js";
 import { MAX_ALT_TEXT_LENGTH } from "../twitter/media.js";
-import type { SessionRecapGraphicInput } from "./types.js";
+import type { SessionRecapGraphicInput, WeeklyRecapGraphicInput } from "./types.js";
 import { formatSessionDateRange } from "./templates/session-recap.js";
 
 const COMPETITION: Record<Match["competitionType"], string> = {
@@ -47,4 +47,14 @@ export function sessionRecapAltText(input: SessionRecapGraphicInput): string {
     + `goal difference ${input.goalDifference > 0 ? "+" : ""}${input.goalDifference}.${division}`;
   if ([...text].length <= MAX_ALT_TEXT_LENGTH) return text;
   throw new Error("Session recap alt text exceeds the supported length.");
+}
+
+export function weeklyRecapAltText(input: WeeklyRecapGraphicInput): string {
+  const date = formatSessionDateRange(input.startAt, input.endAt, input.timezone);
+  const division = input.endingDivision ? ` Ending division: ${input.endingDivision.name}.` : "";
+  const text = `Weekly recap for ${date}: ${input.wins} wins, ${input.draws} draws, ${input.losses} losses; `
+    + `${input.goalsFor} goals scored, ${input.goalsAgainst} goals conceded, ${input.matches} matches played, `
+    + `goal difference ${input.goalDifference > 0 ? "+" : ""}${input.goalDifference}.${division}`;
+  if ([...text].length <= MAX_ALT_TEXT_LENGTH) return text;
+  throw new Error("Weekly recap alt text exceeds the supported length.");
 }

@@ -100,10 +100,6 @@ function groundNumbers(text: string, facts: FactSheet): string | null {
   if (facts.recap) {
     // Aggregates are not tied to an opponent name, so they use a sentinel that never appears in text.
     scorelines.push({ opponent: "\u0000recap", pair: [facts.recap.goalsFor, facts.recap.goalsAgainst] });
-    for (const e of facts.recap.exceptionalPerformances) {
-      const [a, b] = e.scoreline.split("–").map(Number);
-      scorelines.push({ opponent: "\u0000recap", pair: [a!, b!] });
-    }
   }
 
   let subject: string[] = [];

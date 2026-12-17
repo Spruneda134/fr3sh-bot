@@ -86,6 +86,9 @@ export interface PlayerMatchStats {
 export interface Match {
   id: string;
   completedAt: string;
+  matchSource?: "ea" | "json" | "mock" | "unknown";
+  /** True only when the source explicitly identifies this instant as match completion time. */
+  completedAtVerified?: boolean;
   opponentName: string;
   opponentId?: string;
   clubScore: number;

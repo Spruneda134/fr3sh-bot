@@ -61,6 +61,8 @@ export class JsonProvider implements ClubsProvider {
     const data = JSON.parse(await readFile(this.filePath, "utf8")) as { matches?: unknown[] };
     return z.array(matchSchema).parse(data.matches ?? []).map(match => ({
       ...match,
+      matchSource: "json" as const,
+      completedAtVerified: match.completedAtVerified === true,
       raw: match.raw ?? match
     }));
   }

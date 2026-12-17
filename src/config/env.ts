@@ -10,6 +10,8 @@ const schema = z.object({
   CLUB_PLATFORM: z.string().optional().default(""),
   FC_API_BASE_URL: z.string().url().default("https://proclubs.ea.com/api/fc"),
   FC_DATA_PROVIDER: z.enum(["mock", "json", "ea"]).default("mock"),
+  EA_MATCH_TIMESTAMP_SEMANTICS: z.enum(["unverified", "completion"]).default("unverified"),
+  LEGACY_MATCH_SOURCE: z.enum(["unknown", "ea"]).default("unknown"),
   FC_IMPORT_PATH: z.string().optional().default(""),
   SEASON_CALENDAR: z.string().default("").refine(value => {
     try {
@@ -80,7 +82,14 @@ const schema = z.object({
   SESSION_RECAP_GRAPHICS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   GRAPHICS_FALLBACK_TO_TEXT: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
   POST_SESSION_RECAPS: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
+  POST_SESSION_STANDOUTS: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   MIN_MATCHES_FOR_SESSION_RECAP: z.coerce.number().positive().default(3),
+  POST_WEEKLY_RECAPS: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  POST_WEEKLY_STANDOUTS: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  WEEKLY_RECAP_GRAPHICS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  WEEKLY_RECAP_POST_TIME: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).default("12:00"),
+  MIN_MATCHES_FOR_WEEKLY_RECAP: z.coerce.number().int().positive().default(1),
+  WEEKLY_MIN_RATED_APPEARANCES: z.coerce.number().int().positive().default(5),
   ACHIEVEMENTS_ENABLED: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
   ACHIEVEMENT_THRESHOLDS: z.string().optional().default("").refine(value => {
     if (!value.trim()) return true;

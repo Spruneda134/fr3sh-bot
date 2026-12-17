@@ -23,15 +23,17 @@ import type {
   RunRecord,
   StatePatch,
   StoredSnapshot,
-  SyncState
+  SyncState,
+  WeeklyReportRun
 } from "./repository.js";
 import { BaselineRequiredError } from "./repository.js";
 import { recordKey } from "../events/records.js";
 import { intersectsGap } from "../services/reconciliation.js";
+import { completionTimestampEvidence, type MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
 
 export type { QueueItem } from "./repository.js";
 
-type StoredMatch = { match: Match; status: "pending" | "processed" | "baseline" };
+type StoredMatch = { match: Match; status: "pending" | "processed" | "baseline"; observedAt: string };
 
 /**
  * Non-persistent repository for tests, simulations, and read-only previews. It mirrors the semantics of the
@@ -51,6 +53,7 @@ export class MemoryRepository implements BotRepository {
   readonly divisionObservations: Array<{ at: string; snapshot: ClubSnapshot }> = [];
   readonly graphicDecisions = new Map<string, GraphicDecision>();
   readonly records = new Map<string, { value: number; matchId?: string }>();
+  readonly weeklyReports = new Map<string, WeeklyReportRun>();
   private eaPolls: Array<{ at: string; input: EaMemberPollInput }> = [];
   private eaIdentities: EaMemberState["identities"] = [];
   private syncState: SyncState = { revision: 0, consecutiveFailures: 0, discrepancies: [], gaps: [] };
@@ -91,7 +94,7 @@ export class MemoryRepository implements BotRepository {
     let stored = 0;
     for (const match of input.matches) {
       if (this.stored.has(match.id)) continue;
-      this.stored.set(match.id, { match: structuredClone(match), status: "baseline" });
+      this.stored.set(match.id, { match: structuredClone(match), status: "baseline", observedAt: this.now().toISOString() });
       stored++;
     }
     if (input.snapshot) this.snapshots.push({ id: String(this.snapshots.length + 1), snapshot: structuredClone(input.snapshot), at, baseline: true, anomalies: [] });
@@ -111,7 +114,7 @@ export class MemoryRepository implements BotRepository {
     for (const match of matches) {
       if (this.stored.has(match.id)) continue;
       const status = new Date(match.completedAt).getTime() < activation ? "baseline" : "pending";
-      this.stored.set(match.id, { match: structuredClone(match), status });
+      this.stored.set(match.id, { match: structuredClone(match), status, observedAt: this.now().toISOString() });
       inserted.push(match.id);
     }
     return inserted;
@@ -209,6 +212,38 @@ export class MemoryRepository implements BotRepository {
       if (this.state?.session?.id === session.id) this.state = { ...this.state, session: { ...session } };
     }
     return queued;
+  }
+
+  async enqueueEventPair(
+    events: Array<{ event: EventWithText; text: string }>,
+    options: { sessionId?: string; ttlMinutes?: number; weeklyReport?: WeeklyReportRun } = {}
+  ): Promise<number> {
+    if (events.length < 1 || events.length > 2
+      || (events[1] && events[1].event.dependsOnEventId !== events[0]!.event.id)) {
+      throw new Error("An event pair must contain a primary event and an optional dependent event.");
+    }
+    let queued = 0;
+    for (const entry of events) {
+      if (this.storeEvent({ ...entry.event, text: entry.text }, options.ttlMinutes).queued) queued++;
+    }
+    const session = options.sessionId ? this.sessions.get(options.sessionId) : undefined;
+    if (session) {
+      session.recapQueued = true;
+      if (this.state?.session?.id === session.id) this.state = { ...this.state, session: { ...session } };
+    }
+    if (options.weeklyReport) this.weeklyReports.set(options.weeklyReport.weekKey, structuredClone(options.weeklyReport));
+    return queued;
+  }
+
+  async getWeeklyReport(weekKey: string): Promise<WeeklyReportRun | null> {
+    const report = this.weeklyReports.get(weekKey);
+    return report ? structuredClone(report) : null;
+  }
+
+  async saveWeeklyReport(report: WeeklyReportRun): Promise<void> {
+    const existing = this.weeklyReports.get(report.weekKey);
+    if (existing?.status === "queued" || existing?.status === "skipped") return;
+    this.weeklyReports.set(report.weekKey, structuredClone(report));
   }
 
   async hasEvent(eventId: string) {
@@ -568,6 +603,32 @@ export class MemoryRepository implements BotRepository {
       .filter(match => Date.parse(match.completedAt) > from && Date.parse(match.completedAt) <= through)
       .sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt) || a.id.localeCompare(b.id))
       .map(match => structuredClone(match));
+  }
+
+  async getMatchesInInterval(startInclusive: string, endExclusive: string, offset: number, limit: number) {
+    const from = Date.parse(startInclusive);
+    const through = Date.parse(endExclusive);
+    if (!Number.isFinite(from) || !Number.isFinite(through) || from >= through
+      || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+      throw new Error("Match interval query bounds are invalid.");
+    }
+
+    const page = [...this.stored.values()].map(item => item.match)
+      .filter(match => Date.parse(match.completedAt) >= from && Date.parse(match.completedAt) < through)
+      .sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt) || a.id.localeCompare(b.id))
+      .slice(offset, offset + limit + 1);
+    return {
+      matches: page.slice(0, limit).map(match => structuredClone(match)),
+      hasMore: page.length > limit
+    };
+  }
+
+  async hasUnverifiedCompetitiveMatchesObservedSince(start: string, policy: MatchTimestampPolicy = { eaSemantics: "unverified", legacySource: "unknown" }): Promise<boolean> {
+    const at = Date.parse(start);
+    if (!Number.isFinite(at)) throw new Error("Observation boundary is invalid.");
+    return [...this.stored.values()].some(entry => entry.match.competitionType !== "friendly"
+      && (!entry.match.completed || (Date.parse(entry.observedAt) >= at
+        && completionTimestampEvidence(entry.match, policy) === "unverified")));
   }
 
   async getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }) {

@@ -1,4 +1,5 @@
 import type { ClubSnapshot, DetectedEvent, EaMemberStats, GamingSession, Match } from "../types/index.js";
+import type { MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
 
 export type PollMode = "INACTIVE" | "PEAK" | "ACTIVE";
 export type QueueStatus = "pending" | "processing" | "published" | "retrying" | "failed" | "skipped" | "requires_review" | "expired";
@@ -298,6 +299,18 @@ export interface SyncState {
   pollError?: string;
 }
 
+export interface WeeklyReportRun {
+  weekKey: string;
+  intervalStartAt: string;
+  intervalEndAt: string;
+  scheduledAt: string;
+  status: "withheld" | "queued" | "skipped";
+  reason?: string;
+  matchCount: number;
+  matchIds: string[];
+  lastCheckedAt: string;
+}
+
 export interface BotRepository {
   readonly kind: "memory" | "supabase";
   /** Throws if the backing store is unreachable. */
@@ -316,6 +329,12 @@ export interface BotRepository {
   completeMatch(input: CompleteMatchInput): Promise<{ already: boolean; events: number; queued: number }>;
   saveSession(session: GamingSession): Promise<void>;
   enqueueEvent(event: EventWithText, text: string, options?: { sessionId?: string; ttlMinutes?: number }): Promise<boolean>;
+  enqueueEventPair(
+    events: Array<{ event: EventWithText; text: string }>,
+    options?: { sessionId?: string; ttlMinutes?: number; weeklyReport?: WeeklyReportRun }
+  ): Promise<number>;
+  getWeeklyReport(weekKey: string): Promise<WeeklyReportRun | null>;
+  saveWeeklyReport(report: WeeklyReportRun): Promise<void>;
   hasEvent(eventId: string): Promise<boolean>;
   recentTweets(limit?: number): Promise<string[]>;
   claimTweet(options: ClaimOptions): Promise<ClaimResult>;
@@ -349,6 +368,8 @@ export interface BotRepository {
   getSyncState(): Promise<SyncState>;
   saveSyncState(state: SyncState): Promise<boolean>;
   getMatchesBetween(start: string, end: string): Promise<Match[]>;
+  getMatchesInInterval(startInclusive: string, endExclusive: string, offset: number, limit: number): Promise<{ matches: Match[]; hasMore: boolean }>;
+  hasUnverifiedCompetitiveMatchesObservedSince(start: string, policy?: MatchTimestampPolicy): Promise<boolean>;
   getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }): Promise<Record<string, unknown>>;
 }
 

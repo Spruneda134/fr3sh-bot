@@ -3,6 +3,7 @@ import type { DetectedEvent, Match, PlayerMatchStats } from "../types/index.js";
 import { achievementFacts, parseClaims, verifyClaimAgainstMatch, type AchievementFacts } from "./achievements.js";
 import { summarizeSession, type RecapSummary } from "../services/session-recap.js";
 import { divisionName } from "../divisions/divisions.js";
+import { completionTimestampEvidence, type MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
 
 export interface PlayerFacts {
   username: string;
@@ -185,11 +186,17 @@ export interface FactInput {
   clubName: string;
   matches: Match[];
   currentDivision?: number;
+  timestampPolicy?: MatchTimestampPolicy;
 }
 
 const unverified = (event: DetectedEvent, club: string, reason: string): FactSheet => ({
   verified: false, unverifiedReason: reason, eventType: event.type, club, recentResults: []
 });
+
+function recapDataMatches(event: DetectedEvent, recap: RecapSummary): boolean {
+  const keys = ["matches", "wins", "draws", "losses", "goalsFor", "goalsAgainst"] as const;
+  return keys.every(key => event.data[key] === recap[key]);
+}
 
 /**
  * Builds the only facts the AI may use. Everything is derived from the verified match records
@@ -211,12 +218,40 @@ export function buildFactSheet(input: FactInput): FactSheet {
     }
     return { verified: true, eventType: event.type, club: clubName, recentResults: [], achievement: achievementFacts(claims, clubName) };
   }
-  if (event.type === "SESSION_RECAP") {
+  if (event.type === "SESSION_RECAP" || event.type === "WEEKLY_RECAP") {
     const ids = Array.isArray(event.data.matchIds) ? event.data.matchIds.map(String) : [];
     const byId = new Map(input.matches.map(m => [m.id, m]));
     const sessionMatches = ids.map(id => byId.get(id));
-    if (ids.length === 0 || sessionMatches.some(m => m === undefined)) return unverified(event, clubName, "the session's matches are not all in the verified match history");
-    const recap = summarizeSession(sessionMatches as Match[]);
+    if (ids.length === 0 || new Set(ids).size !== ids.length || sessionMatches.some(m => m === undefined)) {
+      return unverified(event, clubName, "the recap's matches are not all in the verified match history");
+    }
+    const matches = sessionMatches as Match[];
+    if (matches.some(match => !match.completed || (event.type === "WEEKLY_RECAP" && match.competitionType === "friendly"))) {
+      return unverified(event, clubName, "the recap includes an ineligible match");
+    }
+    if (event.type === "WEEKLY_RECAP") {
+      const start = Date.parse(String(event.data.intervalStartAt ?? ""));
+      const end = Date.parse(String(event.data.intervalEndAt ?? ""));
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end
+        || matches.some(match => {
+          const at = Date.parse(match.completedAt);
+          return completionTimestampEvidence(match, input.timestampPolicy ?? { eaSemantics: "unverified", legacySource: "unknown" }) === "unverified"
+            || !Number.isFinite(at) || at < start || at >= end;
+        })) {
+        return unverified(event, clubName, "weekly match completion times or interval bounds are not verified");
+      }
+    } else {
+      const times = matches.map(match => Date.parse(match.completedAt));
+      const expectedStart = Math.min(...times);
+      const expectedEnd = Math.max(...times);
+      if (times.some(time => !Number.isFinite(time))
+        || Date.parse(String(event.data.sessionStartAt ?? "")) !== expectedStart
+        || Date.parse(String(event.data.sessionEndAt ?? "")) !== expectedEnd) {
+        return unverified(event, clubName, "session dates do not match the first and last archived matches");
+      }
+    }
+    const recap = summarizeSession(matches);
+    if (!recapDataMatches(event, recap)) return unverified(event, clubName, "the recap totals do not match its stored matches");
     const attributed = isRecord(event.data.clubChanges) ? event.data.clubChanges : {};
     if (typeof attributed.promotions === "number") recap.promotions = attributed.promotions;
     if (typeof attributed.relegations === "number") recap.relegations = attributed.relegations;
@@ -361,7 +396,6 @@ export function allowedNumbers(facts: FactSheet): AllowedNumbers {
   if (facts.recap) {
     const r = facts.recap;
     add(r.matches, r.wins, r.draws, r.losses, r.goalsFor, r.goalsAgainst, r.promotions, r.relegations);
-    for (const e of r.exceptionalPerformances) for (const n of e.scoreline.match(/\d+/g) ?? []) shared.add(String(Number(n)));
   }
   if (facts.match?.perfectRatings) add(10);
   for (const r of facts.recentResults) for (const n of r.scoreline.match(/\d+/g) ?? []) shared.add(String(Number(n)));
@@ -377,13 +411,6 @@ export function allowedNumbers(facts: FactSheet): AllowedNumbers {
     for (const n of numbers) norm(n).forEach(v => pool.add(v));
     players.set(name, pool);
   }
-  for (const leaderEntry of [facts.recap?.topScorers, facts.recap?.topAssisters, facts.recap?.bestAverageRating]) {
-    for (const name of leaderEntry?.usernames ?? []) {
-      const pool = players.get(name.toLowerCase()) ?? new Set<string>();
-      norm(leaderEntry!.value).forEach(v => pool.add(v));
-      players.set(name.toLowerCase(), pool);
-    }
-  }
   return { shared, players };
 }
 
@@ -396,8 +423,6 @@ export function knownNames(facts: FactSheet): string[] {
     ...(facts.topPerformers ?? []).map(p => p.username),
     ...facts.recentResults.map(r => r.opponent),
     facts.callback?.bigWin.opponent,
-    ...Object.keys(facts.achievement?.playerNumbers ?? {}),
-    ...[facts.recap?.topScorers, facts.recap?.topAssisters, facts.recap?.bestAverageRating].flatMap(l => l?.usernames ?? []),
-    ...(facts.recap?.exceptionalPerformances ?? []).map(e => e.username)
+    ...Object.keys(facts.achievement?.playerNumbers ?? {})
   ].filter((n): n is string => Boolean(n)).sort((a, b) => b.length - a.length);
 }

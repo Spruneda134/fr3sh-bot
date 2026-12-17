@@ -16,6 +16,7 @@ import { calculateSeasonTotals, parseSeasonCalendar } from "../src/services/seas
 import { comparableClubDeltas, comparablePlayerDeltas, synchronizationHealth } from "../src/services/reconciliation.js";
 import { startOfDayInTimezone } from "../src/queue/queue.worker.js";
 import { normalizeDivision } from "../src/divisions/divisions.js";
+import { latestWeeklyReportWindow } from "../src/services/weekly-calendar.js";
 
 const command = process.argv[2] ?? "once";
 
@@ -46,6 +47,8 @@ async function main() {
     const seasons = parseSeasonCalendar(env.SEASON_CALENDAR);
     const matches = seasons.length > 0 ? await repository.getMatches(1001) : [];
     const now = new Date();
+    const weeklyWindow = latestWeeklyReportWindow(now, env.TIMEZONE, env.WEEKLY_RECAP_POST_TIME);
+    const weeklyRecap = await repository.getWeeklyReport(weeklyWindow.weekKey);
     const state = await repository.getSyncState();
     const diagnostics = await repository.getDivisionDiagnostics();
     const divisionTransitions = await repository.getDivisionTransitions();
@@ -97,6 +100,21 @@ async function main() {
         graphicsMetricsNote: "Counts cover recorded decisions only; unrecorded publications have unknown media status."
       },
       synchronization: synchronizationHealth(state, now, archived),
+      weeklyRecap: {
+        enabled: env.POST_WEEKLY_RECAPS,
+        standoutsEnabled: env.POST_WEEKLY_STANDOUTS,
+        graphicsEnabled: env.WEEKLY_RECAP_GRAPHICS_ENABLED,
+        timezone: env.TIMEZONE,
+        postTime: env.WEEKLY_RECAP_POST_TIME,
+        timestampPolicy: {
+          eaSemantics: env.EA_MATCH_TIMESTAMP_SEMANTICS,
+          legacySource: env.LEGACY_MATCH_SOURCE,
+          permitsEaWeeklyTimestamps: env.EA_MATCH_TIMESTAMP_SEMANTICS === "completion",
+          note: "Operator acceptance is not independent verification; all other coverage safeguards remain in force."
+        },
+        window: { weekKey: weeklyWindow.weekKey, startAt: weeklyWindow.startAt, endAt: weeklyWindow.endAt },
+        latestRun: weeklyRecap
+      },
       ...(seasons.length > 0 ? { seasons: seasons.map(season => calculateSeasonTotals(season, matches, { now, queryLimit: 1000, reconciled, gaps: state.gaps })) } : {})
     }, null, 2));
     return;

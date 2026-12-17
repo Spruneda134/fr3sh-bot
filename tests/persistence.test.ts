@@ -14,6 +14,8 @@ import { PollMatchesJob } from "../src/jobs/poll-matches.job.js";
 import { applyBaseline, planBaseline } from "../src/jobs/init-baseline.js";
 import { QueueWorker, startOfDayInTimezone } from "../src/queue/queue.worker.js";
 import { MockProvider } from "../src/providers/mock.provider.js";
+import { mapPlayerStats } from "../src/providers/ea.provider.js";
+import { aggregatePlayerStandouts } from "../src/services/player-standouts.js";
 import { TwitterPublisher } from "../src/twitter/publisher.js";
 import type { DetectedEvent, Match, PlayerMatchStats } from "../src/types/index.js";
 import { createTestDatabase } from "./helpers/pglite.js";
@@ -96,6 +98,50 @@ describe("match ingestion and duplicate prevention", () => {
     expect(await count("matches")).toBe(2);
   });
 
+  it("pages a bounded half-open match interval and preserves completion-time evidence", async () => {
+    await repo.ingestMatches([
+      match("at-start", "2026-12-20T06:00:00.000Z", { completedAtVerified: true }),
+      match("inside", "2026-12-23T06:00:00.000Z", { completedAtVerified: true }),
+      match("at-end", "2026-12-27T06:00:00.000Z", { completedAtVerified: true })
+    ]);
+    const first = await repo.getMatchesInInterval("2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", 0, 1);
+    const second = await repo.getMatchesInInterval("2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", 1, 1);
+    expect(first).toMatchObject({ hasMore: true, matches: [{ id: "at-start", completedAtVerified: true }] });
+    expect(second).toMatchObject({ hasMore: false, matches: [{ id: "inside", completedAtVerified: true }] });
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z")).toBe(true);
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2099-01-01T00:00:00Z")).toBe(false);
+    await expect(repo.getMatchesInInterval("2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", -1, 1))
+      .rejects.toBeInstanceOf(RepositoryError);
+  });
+
+  it("persists EA provenance and applies legacy opt-in without trusting imported, malformed, or incomplete rows", async () => {
+    const policy = { eaSemantics: "completion" as const, legacySource: "ea" as const };
+    await repo.ingestMatches([
+      match("sunday", "2026-12-21T05:59:59Z", { matchSource: "ea", raw: { timestamp: 1797832799 } }),
+      match("monday", "2026-12-21T06:00:00Z", { matchSource: "ea" }),
+      match("import", "2026-12-22T06:00:00Z", { matchSource: "json" }),
+      match("friendly", "2026-12-22T06:00:00Z", { matchSource: "json", competitionType: "friendly" })
+    ]);
+    const raw = await ctx.db.query<{ raw: unknown }>("select raw from matches where id = 'sunday'");
+    expect(raw.rows[0]?.raw).toMatchObject({ matchSource: "ea", completedAtVerified: false, eaTimestamp: 1797832799 });
+    const page = await repo.getMatchesInInterval("2026-12-14T06:00:00Z", "2026-12-21T06:00:00Z", 0, 100);
+    expect(page.matches.map(m => m.id)).toContain("sunday");
+    expect(page.matches.map(m => m.id)).not.toContain("monday");
+    expect(page.matches.find(m => m.id === "sunday")).toMatchObject({ matchSource: "ea", completedAtVerified: false });
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z")).toBe(true);
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z", policy)).toBe(true);
+    await ctx.db.query("update matches set raw = raw || '{\"completedAtVerified\":true}'::jsonb where id = 'import'");
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z", policy)).toBe(false);
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z",
+      { eaSemantics: "completion", legacySource: "unknown" })).toBe(true);
+    await ctx.db.query("update matches set raw = '{\"matchSource\":null}'::jsonb where id = 'sunday'");
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z", policy)).toBe(true);
+    const malformed = await repo.getMatchesInInterval("2026-12-14T06:00:00Z", "2026-12-21T06:00:00Z", 0, 100);
+    expect(malformed.matches.find(m => m.id === "sunday")?.matchSource).toBe("unknown");
+    await ctx.db.query("update matches set raw = '{\"matchSource\":\"ea\"}'::jsonb, completed = false where id = 'sunday'");
+    expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2099-01-01T00:00:00Z", policy)).toBe(true);
+  });
+
   it("keeps missing statistics NULL and never coerces them to zero", async () => {
     await repo.ingestMatches([match("new1", iso(-10), {}, [{ playerId: "p1", username: "Ace", rating: 8.5 }])]);
     const row = (await ctx.db.query<Record<string, unknown>>("select goals, assists, shots, red_cards, seconds_played from player_match_stats")).rows[0];
@@ -105,6 +151,89 @@ describe("match ingestion and duplicate prevention", () => {
     const career = (await repo.getCareerStats()).find(r => r.playerId === "p1");
     expect(career).toMatchObject({ matchesPlayed: 1, goalsKnownMatches: 0, ratingKnownMatches: 1 });
     expect(career?.goals).toBeUndefined();
+  });
+
+  it("round-trips EA assists for session and weekly aggregation, distinguishing zero from missing", async () => {
+    const eaPlayers = (first: string | undefined, second: string) => mapPlayerStats({
+      p1: { playername: "PrivateOne", assists: first },
+      p2: { playername: "PrivateTwo", assists: second }
+    });
+    await repo.ingestMatches([
+      match("assist-a", "2025-12-16T18:00:00Z", { matchSource: "ea" }, eaPlayers("2", "0")),
+      match("assist-b", "2025-12-17T18:00:00Z", { matchSource: "ea" }, eaPlayers("0", "1"))
+    ]);
+    const names = new Map([["p1", "Ace"], ["p2", "Bo"]]);
+    const session = await repo.getMatchesBetween("2025-12-16T00:00:00Z", "2025-12-18T00:00:00Z");
+    const weekly = (await repo.getMatchesInInterval("2025-12-15T00:00:00Z", "2025-12-22T00:00:00Z", 0, 100)).matches;
+    for (const [archived, minimum] of [[session, 2], [weekly, 5]] as const) {
+      expect(archived.find(m => m.id === "assist-a")?.playerStats.find(p => p.playerId === "p2")?.assists).toBe(0);
+      expect(aggregatePlayerStandouts(archived, names, minimum).find(item => item.category === "assists"))
+        .toMatchObject({ names: ["Ace"], value: 2 });
+    }
+    await repo.ingestMatches([
+      match("assist-c", "2025-12-18T18:00:00Z", { matchSource: "ea" }, eaPlayers(undefined, "0"))
+    ]);
+    const archived = (await repo.getMatchesInInterval("2025-12-15T00:00:00Z", "2025-12-22T00:00:00Z", 0, 100)).matches;
+    expect(archived.find(m => m.id === "assist-c")?.playerStats.find(p => p.playerId === "p1")?.assists).toBeUndefined();
+    expect(aggregatePlayerStandouts(archived, names, 2).find(item => item.category === "assists")).toBeUndefined();
+  });
+
+  describe("atomic recap pairs and weekly reporting state", () => {
+    it("repairs a missing dependent event without duplicating the primary event", async () => {
+      await repo.initializeBaseline({ matches: [], now: "2026-12-01T00:00:00.000Z" });
+      const session = {
+        id: "session-pair", startAt: "2026-12-10T00:00:00Z", endAt: "2026-12-10T03:00:00Z",
+        active: false, matchIds: ["m1"], wins: 1, draws: 0, losses: 0, goalsFor: 3, goalsAgainst: 1,
+        cleanSheets: 0, recapQueued: false
+      };
+      await repo.saveSession(session);
+      const recap = { id: "session-recap:session-pair", type: "SESSION_RECAP", priority: 5 as const, data: {} };
+      const standout = {
+        id: "session-standouts:session-pair", type: "SESSION_STANDOUTS", priority: 5 as const,
+        dependsOnEventId: recap.id, data: {}
+      };
+      await repo.enqueueEvent(recap, "Team recap", { sessionId: session.id });
+      expect(await repo.enqueueEventPair([
+        { event: recap, text: "Team recap" }, { event: standout, text: "Standouts" }
+      ], { sessionId: session.id })).toBe(1);
+      expect(await count("detected_events")).toBe(2);
+      expect(await count("tweet_queue")).toBe(2);
+      const dependency = await ctx.db.query<{ depends_on_event_id: string }>(
+        "select depends_on_event_id from tweet_queue where event_id = $1", [standout.id]
+      );
+      expect(dependency.rows).toEqual([{ depends_on_event_id: recap.id }]);
+      expect((await repo.getState())?.session?.recapQueued).toBe(true);
+    });
+
+    it("persists weekly report state and finalizes it atomically with the event pair", async () => {
+      await repo.initializeBaseline({ matches: [], now: "2026-12-01T00:00:00.000Z" });
+      const report = {
+        weekKey: "2026-12-07",
+        intervalStartAt: "2026-12-07T06:00:00.000Z",
+        intervalEndAt: "2026-12-14T06:00:00.000Z",
+        scheduledAt: "2026-12-14T18:00:00.000Z",
+        status: "withheld" as const,
+        reason: "awaiting current reconciliation",
+        matchCount: 0,
+        matchIds: [],
+        lastCheckedAt: "2026-12-14T18:00:00.000Z"
+      };
+      await repo.saveWeeklyReport(report);
+      expect(await repo.getWeeklyReport(report.weekKey)).toMatchObject({ status: "withheld", reason: report.reason });
+      const recap = { id: "weekly-recap:2026-12-07", type: "WEEKLY_RECAP", priority: 5 as const, data: {} };
+      const standout = {
+        id: "weekly-standouts:2026-12-07", type: "WEEKLY_STANDOUTS", priority: 5 as const,
+        dependsOnEventId: recap.id, data: {}
+      };
+      expect(await repo.enqueueEventPair([
+        { event: recap, text: "Weekly recap" }, { event: standout, text: "Weekly standouts" }
+      ], { weeklyReport: { ...report, status: "queued", reason: undefined, lastCheckedAt: "2026-12-14T18:01:00.000Z" } })).toBe(2);
+      await repo.saveWeeklyReport({ ...report, status: "withheld", reason: "must not overwrite queued state" });
+      const queued = await repo.getWeeklyReport(report.weekKey);
+      expect(queued?.status).toBe("queued");
+      expect(queued).not.toHaveProperty("reason");
+      expect(await count("weekly_recap_runs")).toBe(1);
+    });
   });
 
   it("preserves real zero values and tracks career totals only once per match", async () => {

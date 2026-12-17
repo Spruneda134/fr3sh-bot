@@ -3,6 +3,8 @@ import type { BotRepository, CoverageGap, EaMemberState, EventWithText, Persiste
 import { performanceConfigFromEnv } from "../config/performance.js";
 import { applyAnnouncementPolicy } from "../events/announcement-policy.js";
 import { attributeClubChanges, sessionEndingDivisionObservation, summarizeSession } from "../services/session-recap.js";
+import { aggregatePlayerStandouts, formatPlayerStandouts } from "../services/player-standouts.js";
+import { formatRecapDateRange } from "../services/recap-dates.js";
 import { BaselineRequiredError } from "../database/repository.js";
 import type { Env } from "../config/env.js";
 import { achievementConfigFromEnv, type AchievementConfig } from "../config/achievements.js";
@@ -414,19 +416,17 @@ export class PollMatchesJob {
     if (!session || session.active || !this.env.POST_SESSION_RECAPS || session.recapQueued || session.matchIds.length < this.env.MIN_MATCHES_FOR_SESSION_RECAP) return 0;
     if (session.coverageIncomplete || intersectsGap(session.startAt, session.endAt ?? session.startAt, gaps)) return 0;
     const raw = await this.repository.getMatches();
-    const sessionIds = new Set(session.matchIds);
-    const hasUnknown = raw.some(match => sessionIds.has(match.id) && match.playerStats.some(player => !names.has(player.playerId)));
-    const known = publicMatches(raw, names).map(match => hasUnknown && sessionIds.has(match.id) ? { ...match, playerStats: [] } : match);
-    const byId = new Map(known.map(m => [m.id, m]));
+    const byId = new Map(raw.map(m => [m.id, m]));
     const sessionMatches = session.matchIds.map(id => byId.get(id)).filter((m): m is Match => Boolean(m));
     if (sessionMatches.length !== session.matchIds.length) return 0;
     const latestMatchAt = Math.max(...sessionMatches.map(match => Date.parse(match.completedAt)));
     const remaining = this.env.MAX_TWEET_AGE_MINUTES - Math.max(0, now.getTime() - latestMatchAt) / 60_000;
     if (remaining <= 0) return 0;
-    const recap = summarizeSession(sessionMatches, performance);
+    const recap = summarizeSession(sessionMatches);
     const timestamps = sessionMatches.map(match => Date.parse(match.completedAt)).sort((a, b) => a - b);
     const sessionStartAt = new Date(timestamps[0]!).toISOString();
     const sessionEndAt = new Date(timestamps[timestamps.length - 1]!).toISOString();
+    const recapDateLabel = formatRecapDateRange(sessionStartAt, sessionEndAt, this.env.TIMEZONE);
     const observationBoundaryAt = session.endAt;
     const observationBoundary = observationBoundaryAt ? Date.parse(observationBoundaryAt) : NaN;
     const validObservationBoundaryAt = observationBoundaryAt && Number.isFinite(observationBoundary)
@@ -463,20 +463,45 @@ export class PollMatchesJob {
         clubChanges,
         sessionStartAt,
         sessionEndAt,
+        recapDateLabel,
         ...(validObservationBoundaryAt ? { sessionObservationAt: validObservationBoundaryAt } : {}),
         ...(endingDivisionObservation ? { endingDivisionObservation } : {})
       }
     };
-    const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division,
-      recentTweets: safeRecentTweets(await this.repository.recentTweets(8), memberState, names), otherTweetsThisMatch: [],
+    const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: sessionMatches, currentDivision: division,
+      recentTweets: [], otherTweetsThisMatch: [],
       historical: this.historicalContext(memberState, names, snapshots) });
-    const text = context.facts.verified ? (await generator.generateDetailed(event, context)).text : await generator.generate(event);
+    if (!context.facts.verified) return 0;
+    const text = (await generator.generateDetailed(event, context)).text;
     const problem = publicCopyProblem(text, memberState, names);
     if (problem) {
       publicWarnings.push(problem);
       return 0;
     }
-    return (await this.repository.enqueueEvent(event, text, { sessionId: session.id, ttlMinutes: Math.floor(remaining) })) ? 1 : 0;
+    const pair: Array<{ event: EventWithText; text: string }> = [{ event, text }];
+    if (this.env.POST_SESSION_STANDOUTS) {
+      const leaders = aggregatePlayerStandouts(sessionMatches, names, performance.recap.minRatedAppearances);
+      if (leaders.length > 0) {
+        const standoutEvent: EventWithText = {
+          id: `session-standouts:${session.id}`,
+          type: "SESSION_STANDOUTS",
+          priority: 5,
+          dependsOnEventId: event.id,
+          data: {
+            matchIds: session.matchIds,
+            sessionStartAt,
+            sessionEndAt,
+            postFriendlyMatches: this.env.POST_FRIENDLY_MATCHES,
+            minimumRatedAppearances: performance.recap.minRatedAppearances,
+            leaders
+          }
+        };
+        const standoutText = formatPlayerStandouts(leaders, "SESSION", recapDateLabel);
+        if (validateTweet(standoutText)) pair.push({ event: standoutEvent, text: standoutText });
+        else publicWarnings.push("Session standouts could not fit a complete category within the post limit.");
+      }
+    }
+    return this.repository.enqueueEventPair(pair, { sessionId: session.id, ttlMinutes: Math.floor(remaining) });
   }
 
   /**

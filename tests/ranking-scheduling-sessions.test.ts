@@ -464,9 +464,8 @@ describe("gaming session simulation", () => {
       expect(text).toContain("4 matches");
       expect(text).toContain("2W 1D 1L");
       expect(text).toContain("14 scored, 6 conceded");
-      expect(text).toContain("Top scorer: Bo (7)");
-      expect(text).toContain("Most assists: Ace (9)");
-      expect(text).toContain("Best average rating: Ace (8)");
+      expect(text).not.toContain("Bo");
+      expect(text).not.toContain("Ace");
       expect(text).not.toContain("Cy");
       expect(weightedTweetLength(text)).toBeLessThanOrEqual(280);
     });
@@ -496,21 +495,14 @@ describe("gaming session simulation", () => {
     });
   });
 
-  it("reports ties and omits leaders when statistics are missing", () => {
-    const tied = summarizeSession([match("t", "2027-01-16T01:05:00Z", {}, [stat("p1", "Ace", 2, 1, 8), stat("p2", "Bo", 2, 1, 8)])]);
-    expect(tied.topScorers).toEqual({ usernames: ["Ace", "Bo"], value: 2 });
-    expect(tied.topAssisters).toEqual({ usernames: ["Ace", "Bo"], value: 1 });
-    const missing = summarizeSession([match("t", "2027-01-16T01:05:00Z", {}, [stat("p1", "Ace", 2, 1, 8), { playerId: "p2", username: "Bo" }])]);
-    expect(missing.topScorers).toBeUndefined();
-    expect(missing.topAssisters).toBeUndefined();
-    expect(missing.bestAverageRating).toBeUndefined();
+  it("keeps the session recap summary team-only", () => {
+    const recap = summarizeSession([match("t", "2027-01-16T01:05:00Z", {}, [stat("p1", "Ace", 2, 1, 8), stat("p2", "Bo", 2, 1, 8)])]);
+    expect(Object.keys(recap).sort()).toEqual(["draws", "goalsAgainst", "goalsFor", "losses", "matches", "wins"]);
   });
 
   it("derives the sample recap from verified simulated data only", () => {
     const recap = summarizeSession([m1, m2, m3, m4]);
     expect(recap).toMatchObject({ matches: 4, wins: 2, draws: 1, losses: 1, goalsFor: 14, goalsAgainst: 6 });
-    expect(recap.topScorers).toEqual({ usernames: ["Bo"], value: 7 });
-    expect(recap.topAssisters).toEqual({ usernames: ["Ace"], value: 9 });
-    expect(recap.bestAverageRating).toEqual({ usernames: ["Ace"], value: 8 });
+    expect(Object.keys(recap)).not.toContain("topScorers");
   });
 });

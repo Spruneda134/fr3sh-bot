@@ -230,20 +230,16 @@ describe("session recaps", () => {
     match("c", iso(-60), { clubScore: 0, opponentScore: 2, result: "loss" }, [player({ goals: 0, assists: 0, rating: 7 })])
   ];
 
-  it("summarises results, goals, leaders and ties from verified stored data", () => {
+  it("summarises team results and goals without embedding player rankings", () => {
     const summary = summarizeSession(sessionMatches);
     expect(summary).toMatchObject({ matches: 3, wins: 1, draws: 1, losses: 1, goalsFor: 5, goalsAgainst: 4 });
-    expect(summary.topScorers).toEqual({ usernames: ["Bo"], value: 4 });
-    expect(summary.topAssisters).toEqual({ usernames: ["Ace"], value: 3 });
-    expect(summary.bestAverageRating?.usernames).toEqual(["Ace"]);
+    expect(Object.keys(summary).sort()).toEqual(["draws", "goalsAgainst", "goalsFor", "losses", "matches", "wins"]);
   });
 
-  it("lists ties and omits leaders when statistics are missing", () => {
-    const tie = summarizeSession([match("t", iso(-5), {}, [player({ goals: 2 }), player({ goals: 2 }, "p2", "Bo")])]);
-    expect(tie.topScorers?.usernames).toEqual(["Ace", "Bo"]);
-    const missing = summarizeSession([match("t", iso(-5), {}, [player({ goals: 2 }), player({}, "p2", "Bo")])]);
-    expect(missing.topScorers).toBeUndefined();
-    expect(missing.bestAverageRating).toBeUndefined();
+  it("keeps session team summaries independent of player-stat completeness", () => {
+    const summary = summarizeSession([match("t", iso(-5), {}, [player({ goals: 2 }), player({}, "p2", "Bo")])]);
+    expect(summary).toMatchObject({ matches: 1, goalsFor: 3, goalsAgainst: 1 });
+    expect(Object.keys(summary)).not.toContain("player");
   });
 
   it("attributes promotions only from trusted snapshots stored inside the session window", () => {

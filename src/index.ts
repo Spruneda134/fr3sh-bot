@@ -7,6 +7,7 @@ import { EaProvider } from "./providers/ea.provider.js";
 import { createProductionRepository } from "./database/factory.js";
 import { RepositoryError } from "./database/repository.js";
 import { PollMatchesJob } from "./jobs/poll-matches.job.js";
+import { WeeklyRecapJob } from "./jobs/weekly-recap.job.js";
 import { TwitterPublisher } from "./twitter/publisher.js";
 import { QueueWorker } from "./queue/queue.worker.js";
 import { createSupabaseClient } from "./database/client.js";
@@ -17,6 +18,7 @@ import { GraphicsService } from "./graphics/graphics.service.js";
 import { MatchGraphicAttachmentService } from "./graphics/attachment.service.js";
 import { XMediaUploader } from "./twitter/media.js";
 import { disabledDivisionDirections } from "./services/division-transitions.js";
+import { AiGenerator } from "./generation/ai.generator.js";
 
 async function main() {
   const env = loadEnv();
@@ -50,6 +52,10 @@ async function main() {
   }
 
   const pollJob = new PollMatchesJob(provider, repository, env, { logger });
+  const weeklyRecapJob = new WeeklyRecapJob(repository, env, new AiGenerator(
+    env.OPENAI_API_KEY, env.OPENAI_MODEL, env.AI_GENERATION_ENABLED, undefined, 3,
+    { reasoningEffort: env.OPENAI_REASONING_EFFORT, maxCompletionTokens: env.OPENAI_MAX_COMPLETION_TOKENS }
+  ), logger);
   const publisher = new TwitterPublisher(oauthTokens, {
     clientId: env.X_CLIENT_ID,
     clientSecret: env.X_CLIENT_SECRET,
@@ -62,6 +68,9 @@ async function main() {
     minSeconds: env.MIN_SECONDS_BETWEEN_TWEETS,
     timezone: env.TIMEZONE,
     maxRetries: env.MAX_PUBLISH_RETRIES,
+    clubName: env.CLUB_NAME,
+    timestampPolicy: { eaSemantics: env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: env.LEGACY_MATCH_SOURCE },
+    weeklyMinRatedAppearances: env.WEEKLY_MIN_RATED_APPEARANCES,
     characterNameOverrides: characterOverrides(env.CHARACTER_NAME_OVERRIDES),
     workerId,
     logger,
@@ -78,6 +87,7 @@ async function main() {
           promotionEnabled: env.PROMOTION_GRAPHICS_ENABLED,
           relegationEnabled: env.RELEGATION_GRAPHICS_ENABLED,
           sessionRecapEnabled: env.SESSION_RECAP_GRAPHICS_ENABLED,
+          weeklyRecapEnabled: env.WEEKLY_RECAP_GRAPHICS_ENABLED,
           timezone: env.TIMEZONE,
           clubName: env.CLUB_NAME,
           postFriendlyMatches: env.POST_FRIENDLY_MATCHES,
@@ -93,12 +103,14 @@ async function main() {
     promotionGraphicsEnabled: env.PROMOTION_GRAPHICS_ENABLED,
     relegationGraphicsEnabled: env.RELEGATION_GRAPHICS_ENABLED,
     sessionRecapGraphicsEnabled: env.SESSION_RECAP_GRAPHICS_ENABLED,
+    weeklyRecapGraphicsEnabled: env.WEEKLY_RECAP_GRAPHICS_ENABLED,
     graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT
   }, "Graphics configuration");
 
   let stopping = false;
   let pollTimer: NodeJS.Timeout | undefined;
   let queueTimer: NodeJS.Timeout | undefined;
+  let weeklyTimer: NodeJS.Timeout | undefined;
   const heartbeat: { timer?: NodeJS.Timeout } = {};
   const inFlight = new Set<Promise<unknown>>();
   const track = <T>(task: Promise<T>): Promise<T> => {
@@ -145,11 +157,27 @@ async function main() {
     }, env.QUEUE_CHECK_INTERVAL_SECONDS * 1000);
   };
 
+  const scheduleWeeklyRecap = () => {
+    if (stopping) return;
+    weeklyTimer = setTimeout(async () => {
+      try {
+        const result = await track(weeklyRecapJob.run());
+        if (result.status !== "not_due" && result.status !== "disabled") {
+          logger.info({ ...result }, "Weekly recap scheduler checked");
+        }
+      } catch (error) {
+        logger.error({ err: error }, "Weekly recap scheduling failed");
+      }
+      scheduleWeeklyRecap();
+    }, 5 * 60_000);
+  };
+
   const shutdown = (signal: string) => {
     if (stopping) return;
     stopping = true;
     if (pollTimer) clearTimeout(pollTimer);
     if (queueTimer) clearTimeout(queueTimer);
+    if (weeklyTimer) clearTimeout(weeklyTimer);
     if (heartbeat.timer) clearInterval(heartbeat.timer);
     Promise.allSettled([...inFlight])
       .then(() => repository.releaseLock(LOCK_NAME, workerId))
@@ -221,8 +249,15 @@ async function main() {
   } catch (error) {
     logger.error({ err: error }, "Initial polling cycle failed");
   }
+  try {
+    const weekly = await track(weeklyRecapJob.run());
+    if (weekly.status !== "not_due" && weekly.status !== "disabled") logger.info({ ...weekly }, "Initial weekly recap check completed");
+  } catch (error) {
+    logger.error({ err: error }, "Initial weekly recap check failed");
+  }
   schedulePoll();
   scheduleQueue();
+  scheduleWeeklyRecap();
 }
 
 main().catch(error => {
