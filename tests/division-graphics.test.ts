@@ -16,7 +16,7 @@ import { MatchGraphicAttachmentService } from "../src/graphics/attachment.servic
 import { divisionGraphicTransition } from "../src/graphics/division-eligibility.js";
 import { GraphicsService } from "../src/graphics/graphics.service.js";
 import {
-  divisionBadgePath, layoutDivisionMovement, renderDivisionMovementGraphic
+  divisionBadgePath, DIVISION_MOVEMENT_VARIANTS, layoutDivisionMovement, renderDivisionMovementGraphic
 } from "../src/graphics/templates/division-movement.js";
 import { divisionPreviewFilename, divisionPreviewFixtures } from "../src/diagnostics/preview-graphics.js";
 import type { StoredSnapshot } from "../src/database/repository.js";
@@ -181,6 +181,23 @@ describe("transition validation", () => {
 });
 
 describe("division movement rendering", () => {
+  it("uses the stadium background with deterministic promotion effects and subdued relegation effects", async () => {
+    expect(DIVISION_MOVEMENT_VARIANTS.promotion.confetti).toBe(true);
+    expect(DIVISION_MOVEMENT_VARIANTS.relegation.confetti).toBe(false);
+    expect(DIVISION_MOVEMENT_VARIANTS.relegation.glow).toBe(false);
+    const background = path.join(process.cwd(), "src", "assets", "graphics", "backgrounds", "promotion-background.webp");
+    const promoted = await renderDivisionMovementGraphic({ direction: "promotion", previous: 6, next: 5 });
+    const promotedWithAsset = await renderDivisionMovementGraphic(
+      { direction: "promotion", previous: 6, next: 5 }, { assets: { background } }
+    );
+    const relegated = await renderDivisionMovementGraphic({ direction: "relegation", previous: 5, next: 6 });
+    const relegatedWithAsset = await renderDivisionMovementGraphic(
+      { direction: "relegation", previous: 5, next: 6 }, { assets: { background } }
+    );
+    expect(promoted.equals(promotedWithAsset)).toBe(true);
+    expect(relegated.equals(relegatedWithAsset)).toBe(true);
+  });
+
   it("renders every fixture as a 1600 x 1600 PNG with deterministic bytes", async () => {
     const fixtures = divisionPreviewFixtures();
     expect(fixtures).toHaveLength(10);
@@ -281,7 +298,7 @@ describe("division graphic publication", () => {
     expect(await service.prepare({ queueId: "q", event: promotion(5, 4)! })).toMatchObject({ status: "ready", mediaId: "media-1", reused: false });
     expect(getMatches).not.toHaveBeenCalled();
     expect(renderDivisionMovement).toHaveBeenCalledWith(expect.objectContaining({ direction: "promotion" }));
-    expect(upload).toHaveBeenCalledWith("t", png, "Fr3sh FC have been promoted from Division 4 to Division 3. The graphic displays the previous and new division badges connected by a gold arrow against a red-lit football stadium.");
+    expect(upload).toHaveBeenCalledWith("t", png, "Fr3sh FC have been promoted from Division 4 to Division 3. The graphic displays the previous and new division badges connected by a gold arrow over a stadium with gold confetti.");
     expect(await service.prepare({ queueId: "q", event: promotion(5, 4)! })).toMatchObject({ reused: true });
     expect(upload).toHaveBeenCalledOnce();
   });
@@ -322,7 +339,7 @@ describe("division graphic publication", () => {
 
   it("builds alt text for both directions within the X limit", () => {
     expect(divisionMovementAltText({ direction: "relegation", previousName: "Division 4", newName: "Division 5" }, "Fr3sh FC"))
-      .toBe("Fr3sh FC have been relegated from Division 4 to Division 5. The graphic displays the previous and new division badges against a dark football stadium.");
+      .toBe("Fr3sh FC have been relegated from Division 4 to Division 5. The graphic displays the previous and new division badges against a subdued, dark stadium.");
     expect(divisionMovementAltText({ direction: "promotion", previousName: "Division 1", newName: "Elite Division" }, "x".repeat(2000)).length).toBeLessThanOrEqual(MAX_ALT_TEXT_LENGTH + 2000);
   });
 });

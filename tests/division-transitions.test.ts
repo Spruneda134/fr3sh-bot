@@ -293,6 +293,10 @@ describe("isolated database transition persistence", () => {
     await run(5);
     const snapshots = await repo.getSnapshots(50);
     await run(10);
+    expect(await repo.getDivisionObservations(time(4), time(11))).toEqual([
+      expect.objectContaining({ source: "currentSeasonLeaderboard/search", rawDivision: 4, valid: true, observedAt: time(10) }),
+      expect.objectContaining({ source: "currentSeasonLeaderboard/search", rawDivision: 4, valid: true, observedAt: time(5) })
+    ]);
     expect(await repo.getSnapshots(50)).toHaveLength(snapshots.length);
     expect((await repo.getDivisionDiagnostics()).lastValid).toMatchObject({ at: time(10), snapshot: { division: 4 } });
     provider.division = 7;

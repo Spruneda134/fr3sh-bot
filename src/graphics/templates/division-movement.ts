@@ -12,6 +12,7 @@ import type { DivisionMovementGraphicInput, DivisionMovementRenderOptions } from
 
 const DIVISION_ROOT = new URL("../../assets/graphics/divisions/", import.meta.url);
 const { canvas, colors, assets: baseAssets } = FULL_TIME_TEMPLATE_CONFIG;
+const PROMOTION_BACKGROUND = fileURLToPath(new URL("../../assets/graphics/backgrounds/promotion-background.webp", import.meta.url));
 
 interface VariantStyle {
   headline: string;
@@ -73,16 +74,16 @@ export interface DivisionMovementLayout {
   newBadgeSize: { width: number; height: number };
 }
 
-interface TrimmedBadge {
+export interface LoadedDivisionBadge {
   buffer: Buffer;
   width: number;
   height: number;
 }
 
-const badgeCache = new Map<string, Promise<{ buffer: Buffer; width: number; height: number }>>();
+const badgeCache = new Map<string, Promise<LoadedDivisionBadge>>();
 
 /** Loads a badge and crops its transparent padding so sizing and alignment use the visible artwork. */
-function loadBadge(file: string): Promise<{ buffer: Buffer; width: number; height: number }> {
+function loadBadge(file: string): Promise<LoadedDivisionBadge> {
   let cached = badgeCache.get(file);
   if (!cached) {
     cached = (async () => {
@@ -109,6 +110,10 @@ function loadBadge(file: string): Promise<{ buffer: Buffer; width: number; heigh
 
 export const divisionBadgePath = (division: NormalizedDivision, root?: string): string =>
   root ? path.join(root, division.badgeAsset) : fileURLToPath(new URL(division.badgeAsset, DIVISION_ROOT));
+
+export function loadDivisionBadge(division: NormalizedDivision, root?: string): Promise<LoadedDivisionBadge> {
+  return loadBadge(divisionBadgePath(division, root));
+}
 
 function fitBox(source: { width: number; height: number }, maxWidth: number, maxHeight: number): { width: number; height: number } {
   const scale = Math.min(maxWidth / source.width, maxHeight / source.height);
@@ -226,7 +231,10 @@ function backdropSvg(direction: TransitionDirection, layout: DivisionMovementLay
   const glow = style.glow
     ? `<defs><radialGradient id="g" cx="${cx}" cy="${cy}" r="${width * 0.34}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFB02E" stop-opacity="0.42"/><stop offset="0.55" stop-color="#E8A020" stop-opacity="0.14"/><stop offset="1" stop-color="#E8A020" stop-opacity="0"/></radialGradient></defs><rect width="${width}" height="${height}" fill="url(#g)"/>`
     : "";
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${glow}${style.confetti ? confettiSvg() : ""}</svg>`;
+  const vignette = direction === "relegation"
+    ? `<defs><radialGradient id="v" cx="50%" cy="45%" r="72%"><stop offset="42%" stop-color="#080606" stop-opacity="0"/><stop offset="100%" stop-color="#080606" stop-opacity="0.58"/></radialGradient></defs><rect width="${width}" height="${height}" fill="url(#v)"/>`
+    : "";
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${glow}${vignette}${style.confetti ? confettiSvg() : ""}</svg>`;
 }
 
 function overlaySvg(direction: TransitionDirection, previous: NormalizedDivision, next: NormalizedDivision, layout: DivisionMovementLayout, fonts: LoadedFonts): string {
@@ -290,7 +298,7 @@ export async function renderDivisionMovementGraphic(input: DivisionMovementGraph
     loadBadge(divisionBadgePath(next, options.assets?.divisions))
   ]);
   const layout = computeDivisionMovementLayout(previous, next, fonts, { previous: prevBadge, next: nextBadge });
-  const resizeBadge = (badge: TrimmedBadge, size: { width: number; height: number }) =>
+  const resizeBadge = (badge: LoadedDivisionBadge, size: { width: number; height: number }) =>
     sharp(badge.buffer).resize({ width: size.width, height: size.height, fit: "fill" }).png().toBuffer();
   const crestWidth = Math.round(width * cfg.crest.width);
   const crest = await sharp(options.assets?.crest ?? baseAssets.crest)
@@ -298,7 +306,7 @@ export async function renderDivisionMovementGraphic(input: DivisionMovementGraph
   const [prevBuffer, nextBuffer] = await Promise.all([
     resizeBadge(prevBadge, layout.previousBadgeSize), resizeBadge(nextBadge, layout.newBadgeSize)
   ]);
-  const background = await readFile(options.assets?.background ?? baseAssets.background);
+  const background = await readFile(options.assets?.background ?? PROMOTION_BACKGROUND);
   return sharp(background)
     .resize(width, height, { fit: "cover", position: "centre" })
     .modulate({ brightness: style.background.brightness, saturation: style.background.saturation })

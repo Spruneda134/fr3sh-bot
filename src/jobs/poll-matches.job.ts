@@ -2,7 +2,7 @@ import type { ClubsProvider } from "../providers/provider.interface.js";
 import type { BotRepository, CoverageGap, EaMemberState, EventWithText, PersistedState, StoredSnapshot, SyncState } from "../database/repository.js";
 import { performanceConfigFromEnv } from "../config/performance.js";
 import { applyAnnouncementPolicy } from "../events/announcement-policy.js";
-import { attributeClubChanges, summarizeSession } from "../services/session-recap.js";
+import { attributeClubChanges, sessionEndingDivisionObservation, summarizeSession } from "../services/session-recap.js";
 import { BaselineRequiredError } from "../database/repository.js";
 import type { Env } from "../config/env.js";
 import { achievementConfigFromEnv, type AchievementConfig } from "../config/achievements.js";
@@ -424,7 +424,26 @@ export class PollMatchesJob {
     const remaining = this.env.MAX_TWEET_AGE_MINUTES - Math.max(0, now.getTime() - latestMatchAt) / 60_000;
     if (remaining <= 0) return 0;
     const recap = summarizeSession(sessionMatches, performance);
-    const snapshots = await this.repository.getSnapshots(20);
+    const timestamps = sessionMatches.map(match => Date.parse(match.completedAt)).sort((a, b) => a - b);
+    const sessionStartAt = new Date(timestamps[0]!).toISOString();
+    const sessionEndAt = new Date(timestamps[timestamps.length - 1]!).toISOString();
+    const observationBoundaryAt = session.endAt;
+    const observationBoundary = observationBoundaryAt ? Date.parse(observationBoundaryAt) : NaN;
+    const validObservationBoundaryAt = observationBoundaryAt && Number.isFinite(observationBoundary)
+      && observationBoundary >= timestamps[timestamps.length - 1]! ? observationBoundaryAt : undefined;
+    const readDivisionEvidence = this.env.GRAPHICS_ENABLED && this.env.SESSION_RECAP_GRAPHICS_ENABLED
+      && Boolean(validObservationBoundaryAt);
+    const [snapshots, divisionObservations, divisionTransitions] = await Promise.all([
+      this.repository.getSnapshots(20),
+      readDivisionEvidence && validObservationBoundaryAt
+        ? this.repository.getDivisionObservations(sessionStartAt, validObservationBoundaryAt)
+        : Promise.resolve([]),
+      readDivisionEvidence ? this.repository.getDivisionTransitions() : Promise.resolve([])
+    ]);
+    const endingDivisionObservation = sessionEndingDivisionObservation(
+      sessionMatches, divisionObservations, validObservationBoundaryAt,
+      divisionTransitions.map(({ state, detectedAt }) => ({ state, detectedAt }))
+    );
     const clubChanges = achievements.enabled
       ? attributeClubChanges(session, snapshots.map(s => ({ at: s.at, baseline: s.baseline, anomalies: s.anomalies, promotions: s.snapshot.promotions, relegations: s.snapshot.relegations })))
       : {};
@@ -440,8 +459,12 @@ export class PollMatchesJob {
         losses: recap.losses,
         goalsFor: recap.goalsFor,
         goalsAgainst: recap.goalsAgainst,
-        recap: { ...recap, ...clubChanges },
-        clubChanges
+        recap: { ...recap, goalDifference: recap.goalsFor - recap.goalsAgainst, ...clubChanges },
+        clubChanges,
+        sessionStartAt,
+        sessionEndAt,
+        ...(validObservationBoundaryAt ? { sessionObservationAt: validObservationBoundaryAt } : {}),
+        ...(endingDivisionObservation ? { endingDivisionObservation } : {})
       }
     };
     const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: division,

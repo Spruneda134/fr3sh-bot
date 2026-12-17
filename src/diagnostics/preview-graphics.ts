@@ -5,6 +5,8 @@ import type { Match } from "../types/index.js";
 import { GraphicsService, matchResultGraphicEvent } from "../graphics/graphics.service.js";
 import { normalizeDivision, type TransitionDirection } from "../divisions/divisions.js";
 import { renderDivisionMovementGraphic } from "../graphics/templates/division-movement.js";
+import { renderSessionRecapGraphic } from "../graphics/templates/session-recap.js";
+import type { SessionRecapGraphicInput } from "../graphics/types.js";
 
 const OUTPUT_DIRECTORY = fileURLToPath(new URL("../../output/graphics/", import.meta.url));
 
@@ -115,6 +117,80 @@ export async function writeDivisionPreviews(): Promise<string[]> {
   for (const fixture of divisionPreviewFixtures()) {
     const image = await renderDivisionMovementGraphic({ direction: fixture.direction, previous: fixture.previous, next: fixture.next });
     const outputPath = path.join(OUTPUT_DIRECTORY, divisionPreviewFilename(fixture));
+    await writeFile(outputPath, image);
+    paths.push(outputPath);
+  }
+  return paths;
+}
+
+export interface SessionPreviewFixture {
+  id: string;
+  input: SessionRecapGraphicInput;
+}
+
+/** Fixed offline examples. Division values are normalized objects, never EA counter values. */
+export function sessionPreviewFixtures(): SessionPreviewFixture[] {
+  const fixture = (id: string, values: Omit<SessionRecapGraphicInput, "timezone">): SessionPreviewFixture => ({
+    id,
+    input: { ...values, timezone: "America/Chicago" }
+  });
+  return [
+    fixture("standard-winning", {
+      wins: 6, draws: 5, losses: 2, goalsFor: 42, goalsAgainst: 24, matches: 13, goalDifference: 18,
+      startAt: "2026-12-16T19:00:00-06:00", endAt: "2026-12-17T01:00:00-06:00", endingDivision: normalizeDivision(3)
+    }),
+    fixture("dominant", {
+      wins: 10, draws: 0, losses: 0, goalsFor: 51, goalsAgainst: 8, matches: 10, goalDifference: 43,
+      startAt: "2026-12-16T18:00:00-06:00", endAt: "2026-12-16T23:00:00-06:00", endingDivision: normalizeDivision(1)
+    }),
+    fixture("losing", {
+      wins: 1, draws: 2, losses: 8, goalsFor: 17, goalsAgainst: 35, matches: 11, goalDifference: -18,
+      startAt: "2026-12-16T18:00:00-06:00", endAt: "2026-12-17T01:00:00-06:00"
+    }),
+    fixture("scoreless", {
+      wins: 0, draws: 3, losses: 0, goalsFor: 0, goalsAgainst: 0, matches: 3, goalDifference: 0,
+      startAt: "2026-12-16T18:00:00-06:00", endAt: "2026-12-16T23:00:00-06:00"
+    }),
+    fixture("large-session", {
+      wins: 20, draws: 8, losses: 12, goalsFor: 120, goalsAgainst: 101, matches: 40, goalDifference: 19,
+      startAt: "2026-12-16T08:00:00-06:00", endAt: "2026-12-17T01:00:00-06:00"
+    }),
+    fixture("unknown-division", {
+      wins: 4, draws: 1, losses: 2, goalsFor: 18, goalsAgainst: 11, matches: 7, goalDifference: 7,
+      startAt: "2026-12-16T18:00:00-06:00", endAt: "2026-12-16T23:00:00-06:00"
+    }),
+    fixture("month-boundary", {
+      wins: 2, draws: 1, losses: 0, goalsFor: 9, goalsAgainst: 4, matches: 3, goalDifference: 5,
+      startAt: "2026-01-31T22:00:00-06:00", endAt: "2026-02-01T01:00:00-06:00"
+    }),
+    fixture("year-boundary", {
+      wins: 1, draws: 1, losses: 1, goalsFor: 5, goalsAgainst: 5, matches: 3, goalDifference: 0,
+      startAt: "2026-12-31T22:00:00-06:00", endAt: "2027-01-01T01:00:00-06:00"
+    })
+  ];
+}
+
+export function divisionBadgePreviewFixtures(): SessionPreviewFixture[] {
+  return [1, 2, 3, 4, 5, 6].map(rawDivision => {
+    const division = normalizeDivision(rawDivision);
+    if (!division) throw new Error(`Unsupported division badge preview value: ${rawDivision}.`);
+    return {
+      id: `division-badge-${division.key}`,
+      input: {
+        wins: 3, draws: 1, losses: 0, goalsFor: 11, goalsAgainst: 4, matches: 4, goalDifference: 7,
+        startAt: "2026-12-16T19:00:00-06:00", endAt: "2026-12-17T01:00:00-06:00",
+        timezone: "America/Chicago", endingDivision: division
+      }
+    };
+  });
+}
+
+export async function writeSessionPreviews(): Promise<string[]> {
+  await mkdir(OUTPUT_DIRECTORY, { recursive: true });
+  const paths: string[] = [];
+  for (const fixture of [...sessionPreviewFixtures(), ...divisionBadgePreviewFixtures()]) {
+    const image = await renderSessionRecapGraphic(fixture.input);
+    const outputPath = path.join(OUTPUT_DIRECTORY, `fixture-session-${filenamePart(fixture.id)}.png`);
     await writeFile(outputPath, image);
     paths.push(outputPath);
   }

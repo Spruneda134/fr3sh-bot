@@ -3,10 +3,12 @@ import { getGraphicTemplate } from "./template-registry.js";
 import type { FullTimeGraphicRenderOptions, MatchResultGraphicEvent } from "./types.js";
 import { validateFullTimeMatch } from "./templates/full-time.js";
 import { renderDivisionMovementGraphic } from "./templates/division-movement.js";
-import type { DivisionMovementGraphicInput } from "./types.js";
+import { sessionRecapTemplate } from "./templates/session-recap.js";
+import type { DivisionMovementGraphicInput, SessionRecapGraphicInput } from "./types.js";
 
 export interface GraphicsServiceOptions extends FullTimeGraphicRenderOptions {
   postFriendlyMatches: boolean;
+  timezone?: string;
 }
 
 export interface RenderedMatchGraphic {
@@ -37,6 +39,10 @@ export class GraphicsService {
   /** Renders a verified adjacent division move. Throws on anything that is not exactly one such move. */
   renderDivisionMovement(input: DivisionMovementGraphicInput): Promise<Buffer> {
     return renderDivisionMovementGraphic(input);
+  }
+
+  renderSessionRecap(input: Omit<SessionRecapGraphicInput, "timezone">): Promise<Buffer> {
+    return sessionRecapTemplate.render({ ...input, timezone: this.options.timezone ?? "America/Chicago" });
   }
 
   async renderMatch(match: Match): Promise<RenderedMatchGraphic | undefined> {

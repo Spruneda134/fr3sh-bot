@@ -214,7 +214,7 @@ The preview shows each tweet's source, weighted length, validation result, rejec
 
 ## Full-time match graphic previews
 
-The local full-time renderer uses the repository's `src/assets/graphics` background and crest with Sharp and bundled Oswald / Noto Sans variable fonts. Both fonts are distributed under the SIL Open Font License 1.1; their license copies are in `src/assets/graphics/fonts`. Rendering is deterministic and does not use OpenAI, Supabase, or X.
+The local graphics renderer uses repository-owned stadium backgrounds, the club crest, and bundled Oswald / Noto Sans variable fonts with Sharp. Full-time results use white floodlights for wins and draws and the existing red floodlights for losses. Both fonts are distributed under the SIL Open Font License 1.1; their license copies are in `src/assets/graphics/fonts`. Rendering is deterministic and does not use OpenAI, Supabase, or X.
 
 Generate ten fixed fixture previews without loading environment configuration:
 
@@ -230,7 +230,7 @@ npm run bot:preview-graphics -- --live
 
 Live preview only reads the provider; it does not start the worker, access the repository, change the queue, or publish/upload anything. Friendlies are included only when `POST_FRIENDLY_MATCHES=true`.
 
-The `GRAPHICS_ENABLED`, `MATCH_RESULT_GRAPHICS_ENABLED`, and `GRAPHICS_FALLBACK_TO_TEXT` settings default to `false`, `true`, and `true`.
+The `GRAPHICS_ENABLED`, `MATCH_RESULT_GRAPHICS_ENABLED`, `SESSION_RECAP_GRAPHICS_ENABLED`, and `GRAPHICS_FALLBACK_TO_TEXT` settings default to `false`, `true`, `false`, and `true`.
 
 ### Promotion and relegation graphics
 
@@ -258,11 +258,29 @@ The deadline task runs independently of EA polling on the queue-check schedule; 
 
 **Flags.** `PROMOTION_GRAPHICS_ENABLED` and `RELEGATION_GRAPHICS_ENABLED` both default to `false` and are independent. They also require `GRAPHICS_ENABLED=true`, a live (non-dry-run) bot and the `media` scope. Match-result graphics are unaffected.
 
+Both movement directions use `promotion-background.webp`. Promotions have deterministic gold confetti and a restrained warm glow; relegations use a darker, vignetted treatment without confetti or glow. The adjacent division badges and verified transition layout are unchanged.
+
 **Previews.** Ten deterministic fixtures (five promotions, five relegations; visual tests only, not real events) are written to `output/graphics`, whatever the flags say, with no network access, queue or database use:
 
 ```
 npm run bot:preview-graphics -- --divisions
 ```
+
+### Session recap graphics
+
+Eligible, finalized `SESSION_RECAP` events can attach one 1600 × 1600 session graphic to the existing recap post. No extra post is created. The graphic uses archived session-match statistics, not EA lifetime totals or the latest-ten-match window; its date range uses the configured `TIMEZONE` and the first/last archived match timestamps. Positive goal difference includes a plus sign. The footer shows the normalized division badge only when a clean, supported `currentSeasonLeaderboard/search` observation was recorded at the final session poll boundary, at or after the last archived match, with no pending transition at session end or ambiguous/expired transition detected during the session. Mid-session, historical-best and publication-time divisions are not used. If trustworthy ending evidence is unavailable, the badge area is left empty. The full-width statistics divider remains; there are no separate division-footer dividers.
+
+`SESSION_RECAP_GRAPHICS_ENABLED=false` is independent of the existing recap eligibility settings and defaults off for visual review. Enabling it does not bypass `GRAPHICS_ENABLED`, `POST_SESSION_RECAPS`, `MIN_MATCHES_FOR_SESSION_RECAP`, archive coverage, expiry, or duplicate safeguards. Failures use the existing media upload, alt-text, retry, fallback, and publication-diagnostic flow. Match dates and any verified ending-division evidence are stored with the recap event. Migration `20261217010000_session_recap_division_observations.sql` adds a read-only RPC for querying the existing V1.2.2 observation table from the session's first match through its final poll boundary; it adds no tables or columns and changes no historical rows. The worker calls this RPC only when both the global graphics flag and the session graphics flag are enabled.
+
+Generate eight deterministic session fixtures (including large/zero statistics, unknown division, and month/year date boundaries) plus six dedicated, consistently positioned division-badge previews:
+
+```
+npm run bot:preview-graphics -- --sessions
+```
+
+The production Docker image already copies the complete backgrounds directory and bundled fonts from the build stage; reference concepts and generated `output/graphics` previews are not runtime assets.
+
+Review the match, division, and session previews before enabling their respective flags. Apply the additive RPC migration before enabling session recap graphics, then enable `GRAPHICS_ENABLED` and the desired independent feature flags. The default remains safe: session recap graphics are disabled, and global `GRAPHICS_ENABLED` still gates all live media.
 
 **Production activation.** After review, stop the old worker and wait for in-flight work to finish; apply migration 11 manually, set the desired flags and optional window, then deploy the matching image (which copies `src/assets/graphics/divisions`). Check `bot:status` before resuming normal operation. Do not initialize a new baseline. Old events, including `club-promotion:26`, are not requeued. To turn graphics off, set their flags to `false`.
 
@@ -270,7 +288,7 @@ npm run bot:preview-graphics -- --divisions
 
 ### Publishing graphics to X
 
-When `GRAPHICS_ENABLED=true` and `MATCH_RESULT_GRAPHICS_ENABLED=true`, queued `MATCH_WIN`, `MATCH_DRAW` and `MATCH_LOSS` announcements are published as one post: the existing caption with the full-time PNG attached. All other announcement types stay text-only. Nothing is rendered or uploaded in dry-run, when `BOT_ENABLED=false`, or when graphics are disabled.
+When `GRAPHICS_ENABLED=true` and the matching feature flag is enabled, supported match results, verified division transitions, and eligible session recaps are each published as one post: the existing caption with its corresponding PNG attached. Nothing is rendered or uploaded in dry-run, when `BOT_ENABLED=false`, or when global graphics are disabled.
 
 The worker verifies the match against stored match data, renders the graphic, uploads it (`POST /2/media/upload`), sets deterministic alt text (`POST /2/media/metadata`), and only then records the publish intent and creates the post with `media.media_ids`. A failure before that point creates no post. Uploaded media IDs are cached in memory per queue item and reused for retries until close to expiry (a restart simply re-uploads). If the post outcome is uncertain, the item goes to `requires_review` and is never reposted.
 
@@ -303,7 +321,7 @@ Official references: [media upload](https://docs.x.com/x-api/media/upload-media)
 - `npm run bot:init-baseline` - dry-run plan for the historical baseline (`-- --confirm` writes it to Supabase)
 - `npm run bot:check-api` - verify Supabase, X OAuth, and FC data-provider integrations
 - `npm run bot:inspect-club` - read-only EA club, division-source comparison, and match inspection
-- `npm run bot:preview-graphics` - read-only fixture graphics; add `-- --live` to preview up to five provider matches, or `-- --divisions` for the ten promotion/relegation fixtures
+- `npm run bot:preview-graphics` - read-only match fixture graphics; add `-- --live` to preview up to five provider matches, `-- --divisions` for ten promotion/relegation fixtures, or `-- --sessions` for session recap fixture graphics
 - `npm run bot:status` - read-only persisted state and queue/match counts from Supabase
 - `npm run bot:simulate` - generate a fixture event preview
 - `npm run bot:auth` - authorize the X account once using local OAuth 2.0 PKCE

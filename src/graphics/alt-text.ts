@@ -1,5 +1,7 @@
 import type { Match } from "../types/index.js";
 import { MAX_ALT_TEXT_LENGTH } from "../twitter/media.js";
+import type { SessionRecapGraphicInput } from "./types.js";
+import { formatSessionDateRange } from "./templates/session-recap.js";
 
 const COMPETITION: Record<Match["competitionType"], string> = {
   league: "league",
@@ -7,11 +9,9 @@ const COMPETITION: Record<Match["competitionType"], string> = {
   friendly: "friendly"
 };
 
-const SCENE = "The score is displayed against a red-lit football stadium with the Fr3sh FC club crest.";
-
 const DIVISION_SCENE = {
-  promotion: "The graphic displays the previous and new division badges connected by a gold arrow against a red-lit football stadium.",
-  relegation: "The graphic displays the previous and new division badges against a dark football stadium."
+  promotion: "The graphic displays the previous and new division badges connected by a gold arrow over a stadium with gold confetti.",
+  relegation: "The graphic displays the previous and new division badges against a subdued, dark stadium."
 } as const;
 
 /** Deterministic alt text from a verified division move; names come from the normalized division table. */
@@ -29,9 +29,22 @@ export function matchResultAltText(match: Match, clubName: string): string {
     : match.result === "loss" ? `${clubName} lost to`
       : `${clubName} drew with`;
   const opponent = match.opponentName.trim().replace(/\s+/gu, " ");
-  const build = (name: string) => `Full-time ${competition} result: ${outcome} ${name} ${score}. ${SCENE}`;
+  const scene = match.result === "loss"
+    ? "The score is displayed against a red-lit football stadium with the Fr3sh FC club crest."
+    : "The score is displayed against a stadium with white floodlights and the Fr3sh FC club crest.";
+  const build = (name: string) => `Full-time ${competition} result: ${outcome} ${name} ${score}. ${scene}`;
   const alt = build(opponent);
   if ([...alt].length <= MAX_ALT_TEXT_LENGTH) return alt;
   const overflow = [...alt].length - MAX_ALT_TEXT_LENGTH;
   return build(`${[...opponent].slice(0, Math.max(1, [...opponent].length - overflow - 1)).join("")}…`);
+}
+
+export function sessionRecapAltText(input: SessionRecapGraphicInput): string {
+  const date = formatSessionDateRange(input.startAt, input.endAt, input.timezone);
+  const division = input.endingDivision ? ` Ending division: ${input.endingDivision.name}.` : "";
+  const text = `Session recap for ${date}: ${input.wins} wins, ${input.draws} draws, ${input.losses} losses; `
+    + `${input.goalsFor} goals scored, ${input.goalsAgainst} goals conceded, ${input.matches} matches played, `
+    + `goal difference ${input.goalDifference > 0 ? "+" : ""}${input.goalDifference}.${division}`;
+  if ([...text].length <= MAX_ALT_TEXT_LENGTH) return text;
+  throw new Error("Session recap alt text exceeds the supported length.");
 }

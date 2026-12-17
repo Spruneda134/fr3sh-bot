@@ -1,4 +1,5 @@
 import type { Match } from "../types/index.js";
+import type { NormalizedDivision } from "../divisions/divisions.js";
 
 export type MatchResultGraphicEvent = "MATCH_WIN" | "MATCH_DRAW" | "MATCH_LOSS";
 
@@ -27,4 +28,18 @@ export interface DivisionMovementGraphicInput {
 
 export interface DivisionMovementRenderOptions {
   assets?: Partial<GraphicAssetPaths> & { divisions?: string };
+}
+
+export interface SessionRecapGraphicInput {
+  wins: number;
+  draws: number;
+  losses: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  matches: number;
+  goalDifference: number;
+  startAt: string;
+  endAt: string;
+  timezone: string;
+  endingDivision?: NormalizedDivision;
 }

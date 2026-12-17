@@ -11,6 +11,7 @@ import {
   type ClaimResult,
   type CompleteMatchInput,
   type DivisionDiagnostics,
+  type DivisionObservation,
   type DivisionFinalization,
   type FailTweetInput,
   type GraphicDecision,
@@ -243,6 +244,10 @@ export class SupabaseRepository implements BotRepository {
 
   async getDivisionDiagnostics(): Promise<DivisionDiagnostics> {
     return this.call<DivisionDiagnostics>("bot_division_diagnostics");
+  }
+
+  async getDivisionObservations(startAt: string, endAt: string): Promise<DivisionObservation[]> {
+    return this.call<DivisionObservation[]>("bot_get_division_observations", { start_at: startAt, end_at: endAt });
   }
 
   async getRecords(): Promise<RecordRow[]> {

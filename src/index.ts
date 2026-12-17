@@ -69,7 +69,7 @@ async function main() {
     ...(env.GRAPHICS_ENABLED ? {
       graphics: new MatchGraphicAttachmentService({
         repository,
-        graphics: new GraphicsService({ clubName: env.CLUB_NAME, postFriendlyMatches: env.POST_FRIENDLY_MATCHES }),
+        graphics: new GraphicsService({ clubName: env.CLUB_NAME, postFriendlyMatches: env.POST_FRIENDLY_MATCHES, timezone: env.TIMEZONE }),
         uploader: new XMediaUploader(),
         tokens: oauthTokens,
         config: {
@@ -77,6 +77,8 @@ async function main() {
           matchResultEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
           promotionEnabled: env.PROMOTION_GRAPHICS_ENABLED,
           relegationEnabled: env.RELEGATION_GRAPHICS_ENABLED,
+          sessionRecapEnabled: env.SESSION_RECAP_GRAPHICS_ENABLED,
+          timezone: env.TIMEZONE,
           clubName: env.CLUB_NAME,
           postFriendlyMatches: env.POST_FRIENDLY_MATCHES,
           live: publisher.canPublish
@@ -90,6 +92,7 @@ async function main() {
     matchResultGraphicsEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
     promotionGraphicsEnabled: env.PROMOTION_GRAPHICS_ENABLED,
     relegationGraphicsEnabled: env.RELEGATION_GRAPHICS_ENABLED,
+    sessionRecapGraphicsEnabled: env.SESSION_RECAP_GRAPHICS_ENABLED,
     graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT
   }, "Graphics configuration");
 

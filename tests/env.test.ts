@@ -11,16 +11,19 @@ describe("environment configuration", () => {
     const defaults = loadEnv({});
     expect(defaults.GRAPHICS_ENABLED).toBe(false);
     expect(defaults.MATCH_RESULT_GRAPHICS_ENABLED).toBe(true);
+    expect(defaults.SESSION_RECAP_GRAPHICS_ENABLED).toBe(false);
     expect(defaults.GRAPHICS_FALLBACK_TO_TEXT).toBe(true);
 
     const enabled = loadEnv({
       GRAPHICS_ENABLED: "true",
       MATCH_RESULT_GRAPHICS_ENABLED: "false",
+      SESSION_RECAP_GRAPHICS_ENABLED: "true",
       GRAPHICS_FALLBACK_TO_TEXT: "false"
     });
     expect(enabled).toMatchObject({
       GRAPHICS_ENABLED: true,
       MATCH_RESULT_GRAPHICS_ENABLED: false,
+      SESSION_RECAP_GRAPHICS_ENABLED: true,
       GRAPHICS_FALLBACK_TO_TEXT: false
     });
 

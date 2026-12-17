@@ -51,6 +51,24 @@ describe("full-time match graphics", () => {
     expect(repeated.equals(result!.image)).toBe(true);
   });
 
+  it("uses the light stadium for wins and draws and retains the red stadium for losses", async () => {
+    const fixtures = [
+      match(),
+      match({ result: "draw", clubScore: 3, opponentScore: 3 }),
+      match({ result: "loss", clubScore: 1, opponentScore: 4 })
+    ];
+    for (const fixture of fixtures) {
+      const expectedBackground = fixture.result === "loss"
+        ? FULL_TIME_TEMPLATE_CONFIG.assets.background
+        : FULL_TIME_TEMPLATE_CONFIG.assets.matchResultGoodBackground;
+      const [selected, expected] = await Promise.all([
+        renderFullTimeGraphic(fixture, { clubName: "Fr3sh FC" }),
+        renderFullTimeGraphic(fixture, { clubName: "Fr3sh FC", assets: { background: expectedBackground } })
+      ]);
+      expect(selected.equals(expected)).toBe(true);
+    }
+  });
+
   it("fits long and Unicode opponent names and scoreless matches", async () => {
     const longName = match({
       opponentName: "International Football United",

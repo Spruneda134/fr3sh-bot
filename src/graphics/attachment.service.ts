@@ -2,11 +2,15 @@ import type { BotRepository } from "../database/repository.js";
 import type { DetectedEvent, Match } from "../types/index.js";
 import { hasMediaScope, type OAuthTokenManager } from "../twitter/oauth.js";
 import { MediaUploadError, type MediaFailureKind, type XMediaUploader } from "../twitter/media.js";
-import { divisionMovementAltText, matchResultAltText } from "./alt-text.js";
+import { normalizeDivision } from "../divisions/divisions.js";
+import { divisionMovementAltText, matchResultAltText, sessionRecapAltText } from "./alt-text.js";
 import { DIVISION_GRAPHIC_EVENT_TYPES, divisionGraphicTransition } from "./division-eligibility.js";
 import type { GraphicsService } from "./graphics.service.js";
+import type { SessionRecapGraphicInput } from "./types.js";
 
 export const GRAPHIC_EVENT_TYPES: ReadonlySet<string> = new Set(["MATCH_WIN", "MATCH_DRAW", "MATCH_LOSS"]);
+const SESSION_RECAP_EVENT_TYPE = "SESSION_RECAP";
+const CURRENT_DIVISION_SOURCE = "currentSeasonLeaderboard/search";
 
 export type GraphicFailureStage = "lookup" | "render" | "authorization" | "upload";
 
@@ -38,6 +42,8 @@ export interface GraphicLogger {
 export interface MatchGraphicAttachmentConfig {
   enabled: boolean;
   matchResultEnabled: boolean;
+  sessionRecapEnabled?: boolean;
+  timezone?: string;
   /** Division graphics default to off; each direction is enabled independently. */
   promotionEnabled?: boolean;
   relegationEnabled?: boolean;
@@ -57,7 +63,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
   constructor(
     private readonly deps: {
       repository: Pick<BotRepository, "getMatches">;
-      graphics: Pick<GraphicsService, "renderMatch" | "renderDivisionMovement">;
+      graphics: Pick<GraphicsService, "renderMatch" | "renderDivisionMovement" | "renderSessionRecap">;
       uploader: Pick<XMediaUploader, "upload">;
       tokens: TokenSource | null;
       config: MatchGraphicAttachmentConfig;
@@ -82,12 +88,14 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     const { config, logger } = this.deps;
     const { queueId, event } = input;
     if (!config.enabled) return { status: "not_applicable", reason: "graphics_disabled" };
+    const sessionRecap = event.type === SESSION_RECAP_EVENT_TYPE;
     const divisionEvent = DIVISION_GRAPHIC_EVENT_TYPES.has(event.type);
-    if (!divisionEvent && !GRAPHIC_EVENT_TYPES.has(event.type)) return { status: "not_applicable", reason: "unsupported_event_type" };
+    if (!sessionRecap && !divisionEvent && !GRAPHIC_EVENT_TYPES.has(event.type)) return { status: "not_applicable", reason: "unsupported_event_type" };
+    if (sessionRecap && !config.sessionRecapEnabled) return { status: "not_applicable", reason: "session_recap_graphics_disabled" };
     if (divisionEvent) {
       const enabled = event.type === "CLUB_PROMOTION" ? config.promotionEnabled : config.relegationEnabled;
       if (!enabled) return { status: "not_applicable", reason: "division_graphics_disabled" };
-    } else if (!config.matchResultEnabled) {
+    } else if (!sessionRecap && !config.matchResultEnabled) {
       return { status: "not_applicable", reason: "match_result_graphics_disabled" };
     }
     if (!config.live) return { status: "not_applicable", reason: "publishing_not_live" };
@@ -104,7 +112,14 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     this.uploads.delete(queueId);
 
     let matchForGraphic: Match | undefined;
-    if (!transition) {
+    let recapForGraphic: SessionRecapGraphicInput | undefined;
+    if (sessionRecap) {
+      try {
+        recapForGraphic = sessionRecapInput(event, config.timezone ?? "America/Chicago");
+      } catch {
+        return this.fail(queueId, "render", "Finalized session recap data is incomplete or inconsistent.", true);
+      }
+    } else if (!transition) {
       const match = await this.lookupMatch(event);
       if ("failure" in match) return this.fail(queueId, "lookup", match.failure, true);
       matchForGraphic = match.match;
@@ -114,7 +129,9 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     if (authorization) return this.fail(queueId, "authorization", authorization, true, "missing_scope");
 
     logger?.info({ queueId, eventId: event.id }, "Graphic rendering started");
-    const rendered = transition ? await this.renderDivision(transition) : await this.render(matchForGraphic!);
+    const rendered = transition ? await this.renderDivision(transition)
+      : sessionRecap ? await this.renderSessionRecap(recapForGraphic!)
+        : await this.render(matchForGraphic!);
     if ("failure" in rendered) {
       return rendered.skip
         ? { status: "not_applicable", reason: rendered.failure }
@@ -123,7 +140,8 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
 
     const altText = transition
       ? divisionMovementAltText({ direction: transition.direction, previousName: transition.previous.name, newName: transition.next.name }, config.clubName)
-      : matchResultAltText(matchForGraphic!, config.clubName);
+      : sessionRecap ? sessionRecapAltText(recapForGraphic!)
+        : matchResultAltText(matchForGraphic!, config.clubName);
     try {
       const uploaded = await this.upload(rendered.image, altText);
       this.uploads.set(queueId, { mediaId: uploaded.mediaId, expiresAt: Date.parse(uploaded.expiresAt) });
@@ -209,6 +227,17 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     }
   }
 
+  private async renderSessionRecap(input: SessionRecapGraphicInput): Promise<{ image: Buffer } | { failure: string; skip?: boolean }> {
+    const started = Date.now();
+    try {
+      const image = await this.deps.graphics.renderSessionRecap(input);
+      this.deps.logger?.info({ durationMs: Date.now() - started, bytes: image.length }, "Session recap graphic rendered");
+      return { image };
+    } catch {
+      return { failure: "Session recap graphic rendering failed." };
+    }
+  }
+
   private async upload(image: Buffer, altText: string) {
     const { tokens, uploader } = this.deps;
     let accessToken = await tokens!.getAccessToken();
@@ -221,4 +250,44 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
       return uploader.upload(accessToken, image, altText);
     }
   }
+}
+
+function sessionRecapInput(event: DetectedEvent, timezone: string): SessionRecapGraphicInput {
+  const recap = event.data.recap;
+  if (!recap || typeof recap !== "object" || Array.isArray(recap)) throw new Error("Missing session recap facts.");
+  const data = recap as Record<string, unknown>;
+  const startAt = event.data.sessionStartAt;
+  const endAt = event.data.sessionEndAt;
+  if (typeof startAt !== "string" || typeof endAt !== "string") throw new Error("Missing finalized session dates.");
+  const start = Date.parse(startAt);
+  const end = Date.parse(endAt);
+  const observationBoundary = typeof event.data.sessionObservationAt === "string"
+    ? Date.parse(event.data.sessionObservationAt) : NaN;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) throw new Error("Invalid finalized session dates.");
+  const number = (key: string): number => {
+    const value = data[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`Invalid session recap ${key}.`);
+    return value;
+  };
+  const wins = number("wins");
+  const draws = number("draws");
+  const losses = number("losses");
+  const goalsFor = number("goalsFor");
+  const goalsAgainst = number("goalsAgainst");
+  const matches = number("matches");
+  const goalDifference = number("goalDifference");
+  if (data.matchesPlayed !== undefined && data.matchesPlayed !== matches) throw new Error("Inconsistent match count.");
+
+  let endingDivision;
+  const observation = event.data.endingDivisionObservation;
+  if (observation && typeof observation === "object" && !Array.isArray(observation)) {
+    const evidence = observation as Record<string, unknown>;
+    const observedAt = typeof evidence.observedAt === "string" ? Date.parse(evidence.observedAt) : NaN;
+    const normalized = normalizeDivision(evidence.rawDivision);
+    if (evidence.source === CURRENT_DIVISION_SOURCE && normalized && Number.isFinite(observedAt)
+      && Number.isFinite(observationBoundary) && observedAt === observationBoundary && observationBoundary >= end) {
+      endingDivision = normalized;
+    }
+  }
+  return { wins, draws, losses, goalsFor, goalsAgainst, matches, goalDifference, startAt, endAt, timezone, endingDivision };
 }

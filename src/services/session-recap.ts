@@ -1,6 +1,46 @@
 import { defaultPerformanceConfig, type PerformanceConfig } from "../config/performance.js";
 import { detectPlayerAchievements } from "../events/event-engine.js";
 import type { GamingSession, Match } from "../types/index.js";
+import type { DivisionObservation, PendingDivisionTransition } from "../database/repository.js";
+import { normalizeDivision } from "../divisions/divisions.js";
+
+const CURRENT_DIVISION_SOURCE = "currentSeasonLeaderboard/search";
+
+export interface SessionEndingDivisionObservation {
+  rawDivision: number;
+  source: string;
+  observedAt: string;
+}
+
+/** Requires final-poll evidence and withholds the badge while a related division move remains unresolved. */
+export function sessionEndingDivisionObservation(
+  matches: Match[],
+  observations: DivisionObservation[],
+  sessionBoundaryAt?: string,
+  transitions: Array<Pick<PendingDivisionTransition, "state" | "detectedAt">> = []
+): SessionEndingDivisionObservation | undefined {
+  if (matches.length === 0 || !sessionBoundaryAt) return undefined;
+  const timestamps = matches.map(match => Date.parse(match.completedAt));
+  if (timestamps.some(timestamp => !Number.isFinite(timestamp))) return undefined;
+  const boundary = Date.parse(sessionBoundaryAt);
+  if (!Number.isFinite(boundary) || boundary < Math.max(...timestamps)) return undefined;
+  const start = Math.min(...timestamps);
+  const unresolvedDuringSession = transitions.some(transition => {
+    if (transition.state === "verified") return false;
+    const detectedAt = Date.parse(transition.detectedAt);
+    if (!Number.isFinite(detectedAt)) return true;
+    if (detectedAt > boundary) return false;
+    return transition.state === "pending" || detectedAt >= start;
+  });
+  if (unresolvedDuringSession) return undefined;
+  const ending = observations.filter(observation =>
+    observation.source === CURRENT_DIVISION_SOURCE && Date.parse(observation.observedAt) === boundary
+  );
+  if (ending.length !== 1) return undefined;
+  const latest = ending[0];
+  if (!latest || !latest.valid || typeof latest.rawDivision !== "number" || !normalizeDivision(latest.rawDivision)) return undefined;
+  return { rawDivision: latest.rawDivision, source: latest.source, observedAt: latest.observedAt };
+}
 
 export interface RecapLeader {
   usernames: string[];

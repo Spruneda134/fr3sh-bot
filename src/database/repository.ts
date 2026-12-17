@@ -144,6 +144,13 @@ export interface DivisionDiagnostics {
   };
 }
 
+export interface DivisionObservation {
+  observedAt: string;
+  source: string;
+  rawDivision?: unknown;
+  valid: boolean;
+}
+
 export interface CompleteMatchInput {
   matchId: string;
   events: EventWithText[];
@@ -332,6 +339,7 @@ export interface BotRepository {
   getDivisionTransitions(): Promise<PendingDivisionTransition[]>;
   expireDivisionTransitions(now: string, disabledDirections?: Array<"promotion" | "relegation">): Promise<DivisionFinalization[]>;
   getDivisionDiagnostics(): Promise<DivisionDiagnostics>;
+  getDivisionObservations(startAt: string, endAt: string): Promise<DivisionObservation[]>;
   getRecords(): Promise<RecordRow[]>;
   upsertRecord(input: RecordUpdate): Promise<boolean>;
   getCareerStats(): Promise<CareerStatsRow[]>;

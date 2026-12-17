@@ -12,6 +12,7 @@ export const FULL_TIME_TEMPLATE_CONFIG = {
   canvas: { width: 1600, height: 1600 },
   assets: {
     background: fileURLToPath(new URL("backgrounds/matchday.webp", ASSET_ROOT)),
+    matchResultGoodBackground: fileURLToPath(new URL("backgrounds/match-result-good.webp", ASSET_ROOT)),
     crest: fileURLToPath(new URL("branding/crest.webp", ASSET_ROOT)),
     oswaldFont: fileURLToPath(new URL("fonts/Oswald-Variable.ttf", ASSET_ROOT)),
     fallbackFont: fileURLToPath(new URL("fonts/NotoSans-Variable.ttf", ASSET_ROOT))
@@ -385,7 +386,9 @@ export async function renderFullTimeGraphic(
 ): Promise<Buffer> {
   validateFullTimeMatch(match, options.clubName);
   const assets: GraphicAssetPaths = {
-    background: options.assets?.background ?? FULL_TIME_TEMPLATE_CONFIG.assets.background,
+    background: options.assets?.background ?? (match.result === "loss"
+      ? FULL_TIME_TEMPLATE_CONFIG.assets.background
+      : FULL_TIME_TEMPLATE_CONFIG.assets.matchResultGoodBackground),
     crest: options.assets?.crest ?? FULL_TIME_TEMPLATE_CONFIG.assets.crest
   };
   const fonts = await loadFonts();

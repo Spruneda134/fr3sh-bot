@@ -430,6 +430,22 @@ export class MemoryRepository implements BotRepository {
     };
   }
 
+  async getDivisionObservations(startAt: string, endAt: string) {
+    const start = Date.parse(startAt);
+    const end = Date.parse(endAt);
+    return this.divisionObservations.flatMap(item => {
+      const observation = item.snapshot.divisionObservation;
+      const at = Date.parse(item.at);
+      if (!observation || !Number.isFinite(at) || at < start || at > end) return [];
+      return [{
+        observedAt: observation.observedAt,
+        source: observation.source,
+        rawDivision: observation.rawDivision,
+        valid: observation.valid
+      }];
+    }).sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
+  }
+
   async getRecords(): Promise<RecordRow[]> {
     return [...this.records].map(([key, entry]) => {
       const [scope, playerId, ...rest] = key.split(":");
