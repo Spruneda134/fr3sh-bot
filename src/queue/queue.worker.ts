@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BotRepository, QueueItem } from "../database/repository.js";
+import type { BotRepository, GraphicDecision, QueueItem } from "../database/repository.js";
 import type { TwitterPublisher } from "../twitter/publisher.js";
 import { publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
 import type { GraphicAttachmentProvider, GraphicLogger, GraphicPreparation } from "../graphics/attachment.service.js";
@@ -105,24 +105,36 @@ export class QueueWorker {
     // Rendering and uploading happen before the publish intent is recorded: they create no post, so a crash
     // here only leaves an unused media identifier and the item is safely claimed again.
     let mediaIds: string[] | undefined;
+    let decision: GraphicDecision = { outcome: "not_applicable", reason: "graphics_disabled" };
     if (this.options.graphics) {
       let prepared: GraphicPreparation;
       try {
         prepared = await this.options.graphics.prepare({ queueId: item.id, event });
       } catch {
+        this.options.logger?.warn({ queueId: item.id, eventId: event.id }, "Graphic preparation failed unexpectedly");
         prepared = { status: "failed", stage: "render", reason: "Graphic preparation failed unexpectedly.", permanent: false };
       }
       if (prepared.status === "ready") {
         mediaIds = [prepared.mediaId];
+        decision = { outcome: "ready" };
       } else if (prepared.status === "failed") {
         if (this.options.graphicsFallbackToText ?? true) {
-          this.options.logger?.warn({ queueId: item.id, stage: prepared.stage, kind: prepared.kind }, "Publishing text-only: graphic unavailable");
+          decision = { outcome: "fallback", reason: `${prepared.stage}:${prepared.kind ?? "unavailable"}` };
+          this.options.logger?.warn({ queueId: item.id, eventId: event.id, stage: prepared.stage, kind: prepared.kind, reason: decision.reason }, "Publishing text-only: graphic unavailable");
         } else {
+          if (!(await this.repository.recordGraphicDecision(item.id, this.workerId,
+            { outcome: "required", reason: `${prepared.stage}:${prepared.kind ?? "unavailable"}` }))) throw new Error("Could not record graphic decision.");
           return this.holdForGraphic(item, prepared);
         }
+      } else {
+        decision = { outcome: "not_applicable", reason: prepared.reason };
+        this.options.logger?.info({ queueId: item.id, eventId: event.id, reason: prepared.reason }, "Graphic not applicable");
       }
+    } else {
+      this.options.logger?.info({ queueId: item.id, eventId: event.id, reason: "graphics_disabled" }, "Graphic not applicable");
     }
 
+    if (!(await this.repository.recordGraphicDecision(item.id, this.workerId, decision))) throw new Error("Could not record graphic decision.");
     // Recorded before the network call: if the process dies after this point the tweet is never resent blindly.
     if (!(await this.repository.markPublishStarted(item.id, this.workerId))) return null;
 
@@ -130,7 +142,8 @@ export class QueueWorker {
     if (result.ok && result.tweetId) {
       this.options.graphics?.release(item.id);
       await this.persistPublished(item.id, result.tweetId);
-      if (mediaIds) this.options.logger?.info({ queueId: item.id, tweetId: result.tweetId }, "Published announcement with graphic");
+      this.options.logger?.info({ queueId: item.id, eventId: event.id, tweetId: result.tweetId },
+        mediaIds ? "Published announcement with graphic" : "Published text-only announcement");
       return { ...item, status: "published", xTweetId: result.tweetId };
     }
     // A definite rejection created no post; a retry uploads fresh media rather than trusting a rejected identifier.

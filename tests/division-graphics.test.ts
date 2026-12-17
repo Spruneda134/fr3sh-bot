@@ -126,21 +126,34 @@ describe("transition validation", () => {
     expect(claimOf(withCounter).divisionTransition).toBeUndefined();
   });
 
-  it("infers one adjacent step only when the previous division was never recorded and nothing contradicts it", () => {
+  it("never infers a previous division when it was not observed", () => {
     const history = [stored(base({ division: undefined }))];
     const inferred = evaluate(history, base({ promotions: 11, division: 4 })).events[0];
-    expect(claimOf(inferred).divisionTransition).toMatchObject({ previousDivision: 5, newDivision: 4, evidence: { source: "inferred_adjacent" } });
+    expect(claimOf(inferred).divisionTransition).toBeUndefined();
     const contradicted = evaluate([stored(base({ division: undefined })), stored(base({ division: 2 }), [], 2)], base({ promotions: 11, division: 4 })).events[0];
     expect(claimOf(contradicted).divisionTransition).toBeUndefined();
     expect(claimOf(evaluate(history, base({ promotions: 11, division: 7 })).events[0]).divisionTransition).toBeUndefined();
-    expect(claimOf(evaluate(history, base({ promotions: 11, division: 1 })).events[0]).divisionTransition).toMatchObject({ previousDivision: 2 });
+    expect(claimOf(evaluate(history, base({ promotions: 11, division: 1 })).events[0]).divisionTransition).toBeUndefined();
     expect(claimOf(evaluate(history, base({ promotions: 11, division: undefined })).events[0]).divisionTransition).toBeUndefined();
     expect(claimOf(evaluate(history, base({ relegations: 5, division: 7 })).events[0]).divisionTransition).toBeUndefined();
+  });
+
+  it("requires a trusted source on both snapshots when migrating from a legacy source", () => {
+    const source = "currentSeasonLeaderboard/search";
+    const previous = stored(base({ division: 5 }));
+    const next = base({ promotions: 11, division: 4, divisionSource: source });
+    expect(claimOf(evaluate([previous], next, { requiredDivisionSource: source }).events[0]).divisionTransition).toBeUndefined();
+    previous.snapshot.divisionSource = source;
+    expect(claimOf(evaluate([previous], next, { requiredDivisionSource: source }).events[0]).divisionTransition).toBeDefined();
+    expect(evaluate([stored(base({ division: 7 }))], base({ division: 3, divisionSource: source }), { requiredDivisionSource: source }).events).toEqual([]);
   });
 
   it("needs a clean previous snapshot", () => {
     const flagged = evaluate([stored(base({ division: 5 }), ["wins"])], base({ promotions: 11, division: 4 })).events[0];
     expect(claimOf(flagged).divisionTransition).toBeUndefined();
+    const missingOpposite = evaluate([stored(base({ division: 5, relegations: undefined }))],
+      base({ promotions: 11, division: 4, relegations: undefined })).events[0];
+    expect(claimOf(missingOpposite).divisionTransition).toBeUndefined();
   });
 
   it("keeps the historical transition when the current division later changes", () => {
@@ -156,6 +169,10 @@ describe("transition validation", () => {
     expect(claim.value).toBe(11);
     expect(divisionGraphicTransition({ ...event, data: { ...event.data, claims: [{ ...claim, divisionTransition: { ...(claim.divisionTransition as object), newDivision: 2 } }] } })).toBeUndefined();
     expect(divisionGraphicTransition({ ...event, data: { ...event.data, claims: [{ ...claim, value: 99 }] } })).toBeUndefined();
+    const transition = claim.divisionTransition as { evidence: Record<string, unknown> };
+    expect(divisionGraphicTransition({ ...event, data: { ...event.data, claims: [{
+      ...claim, divisionTransition: { ...transition, evidence: { ...transition.evidence, source: "inferred_adjacent" } }
+    }] } })).toBeUndefined();
     expect(divisionGraphicTransition({ ...event, type: "CLUB_RELEGATION" })).toBeUndefined();
     expect(divisionGraphicTransition({ ...event, data: { clubName: "Fr3sh FC" } })).toBeUndefined();
     expect(verifiedTransition({ direction: "promotion", previousDivision: 5, newDivision: 4 })).toBeUndefined();

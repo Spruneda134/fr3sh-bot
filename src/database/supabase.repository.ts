@@ -10,8 +10,12 @@ import {
   type ClaimOptions,
   type ClaimResult,
   type CompleteMatchInput,
+  type DivisionDiagnostics,
+  type DivisionFinalization,
   type FailTweetInput,
+  type GraphicDecision,
   type PersistedState,
+  type PendingDivisionTransition,
   type PlayerDebutEvidence,
   type ProcessSnapshotInput,
   type QueueItem,
@@ -163,6 +167,10 @@ export class SupabaseRepository implements BotRepository {
     return Boolean((await this.call<Json>("bot_mark_publish_started", { queue_id: queueId, worker_id: workerId })).ok);
   }
 
+  async recordGraphicDecision(queueId: string, workerId: string, decision: GraphicDecision) {
+    return Boolean((await this.call<Json>("bot_record_graphic_decision", { queue_id: queueId, worker_id: workerId, decision })).ok);
+  }
+
   async completeTweet(queueId: string, workerId: string, tweetId: string) {
     return Boolean((await this.call<Json>("bot_complete_tweet", { queue_id: queueId, worker_id: workerId, tweet_id: tweetId })).ok);
   }
@@ -207,16 +215,34 @@ export class SupabaseRepository implements BotRepository {
   }
 
   async processSnapshot(input: ProcessSnapshotInput) {
-    const data = await this.call<Json>("bot_process_snapshot", {
+    const data = await this.call<Json>("bot_process_snapshot_v122", {
       snapshot: input.snapshot,
       snapshot_at: input.at,
       anomalies: input.anomalies ?? [],
       events: input.events,
       expected_previous_id: input.expectedPreviousId ?? null,
       check_previous: input.expectedPreviousId !== undefined,
-      ttl_minutes: input.ttlMinutes
+      ttl_minutes: input.ttlMinutes,
+      division_pending: input.divisionPending ?? [],
+      division_resolutions: input.divisionResolutions ?? []
     });
     return { saved: Boolean(data.saved), stale: Boolean(data.stale), events: Number(data.events ?? 0), queued: Number(data.queued ?? 0) };
+  }
+
+  async getDivisionTransitions(): Promise<PendingDivisionTransition[]> {
+    return this.call<PendingDivisionTransition[]>("bot_get_division_transitions");
+  }
+
+  async recordDivisionObservation(snapshot: ClubSnapshot): Promise<void> {
+    await this.call("bot_record_division_observation", { snapshot });
+  }
+
+  async expireDivisionTransitions(now: string, disabledDirections: Array<"promotion" | "relegation"> = []): Promise<DivisionFinalization[]> {
+    return this.call<DivisionFinalization[]>("bot_expire_division_transitions", { now, disabled_directions: disabledDirections });
+  }
+
+  async getDivisionDiagnostics(): Promise<DivisionDiagnostics> {
+    return this.call<DivisionDiagnostics>("bot_division_diagnostics");
   }
 
   async getRecords(): Promise<RecordRow[]> {

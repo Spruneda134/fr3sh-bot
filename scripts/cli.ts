@@ -2,7 +2,7 @@ import pino from "pino";
 import { loadEnv } from "../src/config/env.js";
 import { MockProvider } from "../src/providers/mock.provider.js";
 import { JsonProvider } from "../src/providers/json.provider.js";
-import { EaProvider } from "../src/providers/ea.provider.js";
+import { CURRENT_DIVISION_ENDPOINT, EaProvider } from "../src/providers/ea.provider.js";
 import { createIsolatedRepository, createProductionRepository } from "../src/database/factory.js";
 import { applyBaseline, planBaseline, renderBaselinePlan } from "../src/jobs/init-baseline.js";
 import { PollMatchesJob } from "../src/jobs/poll-matches.job.js";
@@ -15,6 +15,7 @@ import type { DetectedEvent } from "../src/types/index.js";
 import { calculateSeasonTotals, parseSeasonCalendar } from "../src/services/season-calendar.js";
 import { comparableClubDeltas, comparablePlayerDeltas, synchronizationHealth } from "../src/services/reconciliation.js";
 import { startOfDayInTimezone } from "../src/queue/queue.worker.js";
+import { normalizeDivision } from "../src/divisions/divisions.js";
 
 const command = process.argv[2] ?? "once";
 
@@ -46,6 +47,17 @@ async function main() {
     const matches = seasons.length > 0 ? await repository.getMatches(1001) : [];
     const now = new Date();
     const state = await repository.getSyncState();
+    const diagnostics = await repository.getDivisionDiagnostics();
+    const divisionTransitions = await repository.getDivisionTransitions();
+    const currentSnapshot = diagnostics.current;
+    const lastValid = diagnostics.lastValid;
+    const currentValid = currentSnapshot?.snapshot.divisionSource === CURRENT_DIVISION_ENDPOINT
+      ? normalizeDivision(currentSnapshot.snapshot.division) : undefined;
+    const observation = currentSnapshot?.snapshot.divisionObservation;
+    const currentAge = currentSnapshot ? Math.floor((now.getTime() - Date.parse(currentSnapshot.at)) / 1000) : null;
+    const fresh = currentAge !== null && currentAge >= 0
+      && currentAge <= Math.max(env.INACTIVE_POLL_INTERVAL_MINUTES, env.PEAK_POLL_INTERVAL_MINUTES, env.ACTIVE_POLL_INTERVAL_MINUTES) * 120
+      && !state.clubError && !state.matchError && !state.pollError && !state.consecutiveFailures;
     const status = await repository.getStatus({ dayStart: startOfDayInTimezone(now, env.TIMEZONE).toISOString(),
       maxPerDay: env.MAX_TWEETS_PER_DAY, resultReserve: env.MATCH_RESULT_DAILY_RESERVE,
       now: now.toISOString(), maxAgeMinutes: env.MAX_TWEET_AGE_MINUTES, publishingEnabled: env.BOT_ENABLED && !env.DRY_RUN });
@@ -68,6 +80,22 @@ async function main() {
     console.log(JSON.stringify({
       state: await repository.getState(),
       ...status,
+      division: {
+        currentRaw: fresh ? observation?.rawDivision ?? currentValid?.rawValue ?? null : null,
+        currentNormalized: fresh ? currentValid?.name ?? null : null,
+        currentObservationValid: fresh ? observation?.valid ?? Boolean(currentValid) : false,
+        currentObservationError: fresh ? observation?.error ?? null : null,
+        source: CURRENT_DIVISION_ENDPOINT,
+        lastSuccessfulObservationAt: lastValid?.at ?? null,
+        observationAgeSeconds: lastValid ? Math.max(0, Math.floor((now.getTime() - Date.parse(lastValid.at)) / 1000)) : null,
+        lastKnownValid: lastValid ? { raw: lastValid.snapshot.division, name: normalizeDivision(lastValid.snapshot.division)?.name, at: lastValid.at } : null,
+        baselineEstablished: Boolean(lastValid),
+        transitions: divisionTransitions.map(({ event: _event, ...transition }) => { void _event; return transition; }),
+        sourceDisagreement: null,
+        observationStatus: !currentValid ? "unavailable" : fresh ? "fresh" : "stale_or_poll_failure",
+        graphics: diagnostics.graphics,
+        graphicsMetricsNote: "Counts cover recorded decisions only; unrecorded publications have unknown media status."
+      },
       synchronization: synchronizationHealth(state, now, archived),
       ...(seasons.length > 0 ? { seasons: seasons.map(season => calculateSeasonTotals(season, matches, { now, queryLimit: 1000, reconciled, gaps: state.gaps })) } : {})
     }, null, 2));

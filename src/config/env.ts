@@ -33,6 +33,7 @@ const schema = z.object({
   EA_MEMBER_ACTIVE_POLL_INTERVAL_MINUTES: z.coerce.number().positive().optional(),
   EA_MEMBER_INACTIVE_POLL_INTERVAL_MINUTES: z.coerce.number().positive().optional(),
   RECONCILIATION_INTERVAL_HOURS: z.coerce.number().positive().default(6),
+  DIVISION_TRANSITION_VERIFICATION_MINUTES: z.coerce.number().int().positive().max(1440).default(30),
   EA_GOAL_MILESTONE_INTERVAL: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(100),
   EA_ASSIST_MILESTONE_INTERVAL: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(100),
   EA_APPEARANCE_MILESTONE_INTERVAL: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(100),

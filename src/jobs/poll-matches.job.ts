@@ -11,7 +11,7 @@ import { evaluateSnapshot } from "../events/club-achievements.js";
 import { clubMilestoneWatches } from "../events/milestone-watch.js";
 import { evaluateRecords, recordKey, seedRecords, type RecordBook } from "../events/records.js";
 import { AiGenerator, type ChatClient } from "../generation/ai.generator.js";
-import { EaHttpError, type EaProvider } from "../providers/ea.provider.js";
+import { CURRENT_DIVISION_ENDPOINT, EaHttpError, type EaProvider } from "../providers/ea.provider.js";
 import { buildGenerationContext, type ContextInput } from "../generation/context.js";
 import { characterOverrides, evaluateMembers, publicCopyProblem, publicMatches, publicPlayerNames, safeRecentTweets } from "../services/ea-members.js";
 import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types/index.js";
@@ -20,7 +20,9 @@ import { determineMode, getPollingInterval } from "../scheduler/adaptive-schedul
 import { parseSeasonCalendar } from "../services/season-calendar.js";
 import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, intersectsGap, possibleGap, reconcileClub } from "../services/reconciliation.js";
 import { debutConfirmations, eligibleDebut, makeDebutEvent } from "../services/player-debut.js";
-import { validateTweet } from "../generation/template.generator.js";
+import { TemplateGenerator, validateTweet } from "../generation/template.generator.js";
+import { disabledDivisionDirections, planDivisionTransitions } from "../services/division-transitions.js";
+import { normalizeDivision } from "../divisions/divisions.js";
 import type { PlayerMatchStats } from "../types/index.js";
 
 export interface PollOutcome {
@@ -41,7 +43,7 @@ const VERIFIED_ONLY_TYPES = new Set([
   "WINNING_STREAK", "LOSING_STREAK", "UNBEATEN_STREAK", "PLAYER_DEBUT"
 ]);
 
-const TRACKED_SNAPSHOT_FIELDS = ["division", "promotions", "relegations", "highestDivision", "gamesPlayed", "leagueMatches", "playoffMatches", "wins", "draws", "losses", "goalsFor", "goalsAgainst", "cleanSheets"] as const;
+const TRACKED_SNAPSHOT_FIELDS = ["division", "divisionSource", "divisionCalendar", "promotions", "relegations", "highestDivision", "gamesPlayed", "leagueMatches", "playoffMatches", "wins", "draws", "losses", "goalsFor", "goalsAgainst", "cleanSheets"] as const;
 
 const sameTracked = (a: ClubSnapshot, b: ClubSnapshot) => TRACKED_SNAPSHOT_FIELDS.every(field => a[field] === b[field]);
 
@@ -53,6 +55,7 @@ export interface PollJobOptions {
   autoBaseline?: boolean;
   /** Tests only: an injected OpenAI-compatible client. */
   chatClient?: ChatClient;
+  logger?: { info: (fields: Record<string, unknown>, message: string) => void; warn: (fields: Record<string, unknown>, message: string) => void };
 }
 
 const EMPTY: PollOutcome = { retrieved: 0, newMatches: 0, events: 0, queued: 0 };
@@ -62,6 +65,9 @@ export class PollMatchesJob {
   private startupReconciliation = true;
   private lastDetectedMatchAt?: string;
   private mode: PersistedState["mode"] = "INACTIVE";
+  private divisionAttempted = false;
+  private divisionValue?: number;
+  private divisionObservation?: NonNullable<ClubSnapshot["divisionObservation"]>;
 
   constructor(
     private readonly provider: ClubsProvider,
@@ -77,6 +83,9 @@ export class PollMatchesJob {
   async run(now = new Date()): Promise<PollOutcome> {
     if (this.running) return { ...EMPTY };
     this.running = true;
+    this.divisionAttempted = false;
+    this.divisionValue = undefined;
+    this.divisionObservation = undefined;
     let state: PersistedState | null = null;
     let matchSynced = false;
     try {
@@ -88,6 +97,9 @@ export class PollMatchesJob {
         await this.repository.recordRun({ outcome: "success", retrieved: initial.length, newMatches: 0, events: 0, queued: 0 });
         return { ...EMPTY, retrieved: initial.length };
       }
+      const expiredTransitions = await this.repository.expireDivisionTransitions(now.toISOString(), disabledDivisionDirections(this.env));
+      for (const transition of expiredTransitions) this.options.logger?.info({ ...transition },
+        transition.state === "expired" ? "Division transition verification timed out" : "Division transition withheld");
       this.lastDetectedMatchAt = state.lastDetectedMatchAt;
       this.mode = state.mode;
       if (state.backoffUntil && new Date(state.backoffUntil).getTime() > now.getTime()) {
@@ -145,7 +157,7 @@ export class PollMatchesJob {
       let snapshotError: string | undefined;
       let clubResult: Awaited<ReturnType<PollMatchesJob["processClubSnapshot"]>> | undefined;
       try {
-        const outage = state.consecutiveFailures > 0 || syncBefore.consecutiveFailures > 0 || Boolean(syncBefore.matchError)
+        const outage = state.consecutiveFailures > 0 || syncBefore.consecutiveFailures > 0 || Boolean(syncBefore.matchError) || Boolean(syncBefore.candidate)
           || Boolean(possibleGap({ state: syncBefore, activationAt: state.activationAt, now: now.toISOString(), retrieved, previouslyArchived }));
         clubResult = await this.processClubSnapshot(achievements, generator, division, memberState, names, now, { outage, gaps: syncBefore.gaps });
         eventCount += clubResult.events;
@@ -479,14 +491,22 @@ export class PollMatchesJob {
   private async processClubSnapshot(config: AchievementConfig, generator: AiGenerator, division: number | undefined, memberState: EaMemberState, names: Map<string, string>, now: Date, health: { outage: boolean; gaps: CoverageGap[] }) {
     let latest = await this.provider.getClub();
     const currentDivision = division ?? (config.enabled ? await this.currentDivision() : undefined);
-    if (currentDivision !== undefined) latest = { ...latest, division: currentDivision };
-    const history: StoredSnapshot[] = await this.repository.getSnapshots(5);
+    if (this.divisionObservation) {
+      latest = { ...latest, divisionObservedAt: now.toISOString(),
+        divisionObservation: { ...this.divisionObservation, observedAt: now.toISOString() } };
+    }
+    if (currentDivision !== undefined) latest = { ...latest, division: currentDivision,
+      ...(this.provider.name === "ea" ? { divisionSource: CURRENT_DIVISION_ENDPOINT, divisionObservedAt: now.toISOString(),
+        divisionCalendar: this.env.SEASON_CALENDAR } : {}) };
+    const history: StoredSnapshot[] = await this.repository.getSnapshots(50);
     const sinceIso = history[0]?.at;
-    const seasonBoundary = sinceIso !== undefined && parseSeasonCalendar(this.env.SEASON_CALENDAR).some(season =>
-      [season.start, season.end].some(edge => Date.parse(edge) > Date.parse(sinceIso) && Date.parse(edge) <= now.getTime()));
+    const seasonBoundary = sinceIso !== undefined && (parseSeasonCalendar(this.env.SEASON_CALENDAR).some(season =>
+      [season.start, season.end].some(edge => Date.parse(edge) > Date.parse(sinceIso) && Date.parse(edge) <= now.getTime()))
+      || (this.provider.name === "ea" && (history[0]?.snapshot.divisionCalendar ?? "") !== this.env.SEASON_CALENDAR));
     const outage = health.outage || (sinceIso !== undefined && intersectsGap(sinceIso, now.toISOString(), health.gaps));
     const evaluation = evaluateSnapshot({ history, latest, config, clubName: this.env.CLUB_NAME,
-      transitionContext: { outage, seasonBoundary, now: now.toISOString() } });
+      transitionContext: { outage, seasonBoundary, now: now.toISOString(),
+        ...(this.provider.name === "ea" ? { requiredDivisionSource: CURRENT_DIVISION_ENDPOINT } : {}) } });
     if (!config.enabled) evaluation.events = [];
     if (config.enabled && this.env.MILESTONE_WATCH_ENABLED) {
       const watches = clubMilestoneWatches({
@@ -496,8 +516,21 @@ export class PollMatchesJob {
       const already = await Promise.all(watches.map(event => this.repository.hasEvent(event.id)));
       evaluation.events.push(...watches.filter((_, index) => !already[index]));
     }
+    const transitions = await this.repository.getDivisionTransitions();
+    const transitionPlan = planDivisionTransitions({
+      events: evaluation.events, latest, history, pending: transitions, now: now.toISOString(),
+      windowMinutes: this.env.DIVISION_TRANSITION_VERIFICATION_MINUTES,
+      enabled: {
+        promotion: config.enabled && this.env.GRAPHICS_ENABLED && this.env.PROMOTION_GRAPHICS_ENABLED && this.env.BOT_ENABLED && !this.env.DRY_RUN,
+        relegation: config.enabled && this.env.GRAPHICS_ENABLED && this.env.RELEGATION_GRAPHICS_ENABLED && this.env.BOT_ENABLED && !this.env.DRY_RUN
+      },
+      requireEaSource: this.provider.name === "ea", outage, gaps: health.gaps, calendar: this.env.SEASON_CALENDAR,
+      anomalies: evaluation.anomalies
+    });
     const previous = history[0];
-    if (previous && previous.anomalies.length === 0 && evaluation.anomalies.length === 0 && evaluation.events.length === 0 && sameTracked(previous.snapshot, latest)) {
+    if (previous && previous.anomalies.length === 0 && evaluation.anomalies.length === 0 && transitionPlan.events.length === 0
+      && transitionPlan.pending.length === 0 && transitionPlan.resolutions.length === 0 && sameTracked(previous.snapshot, latest)) {
+      if (latest.divisionObservation) await this.repository.recordDivisionObservation(latest);
       return { events: 0, queued: 0, latest, anomalies: evaluation.anomalies };
     }
 
@@ -505,25 +538,64 @@ export class PollMatchesJob {
     const recentTweets = safeRecentTweets(await this.repository.recentTweets(8), memberState, names);
     const siblings: string[] = [];
     const events: Array<DetectedEvent & { text: string }> = [];
-    for (const event of evaluation.events) {
-      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: latest.division, recentTweets,
+    const generateEvent = async (event: DetectedEvent, includeDivision: boolean) => {
+      const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: known, currentDivision: includeDivision ? latest.division : undefined, recentTweets,
         otherTweetsThisMatch: siblings, historical: this.historicalContext(memberState, names, history) });
-      if (!context.facts.verified) continue;
+      if (!context.facts.verified) throw new Error("Club achievement facts could not be verified.");
       const text = (await generator.generateDetailed(event, context)).text;
       const problem = publicCopyProblem(text, memberState, names);
       if (problem) throw new Error(problem);
       siblings.push(text);
-      events.push({ ...event, text });
+      return { ...event, text };
+    };
+    for (const event of transitionPlan.events) {
+      events.push(await generateEvent(event, true));
+    }
+    for (const pending of transitionPlan.pending) {
+      const text = new TemplateGenerator().generateWithClaims(pending.event);
+      const problem = publicCopyProblem(text, memberState, names);
+      if (problem || !validateTweet(text)) throw new Error(problem ?? "Pending division announcement is invalid.");
+      pending.event = { ...pending.event, text,
+        expiresAt: new Date(now.getTime() + this.env.MAX_TWEET_AGE_MINUTES * 60_000).toISOString() };
+    }
+    for (const resolution of transitionPlan.resolutions) {
+      if (resolution.state === "verified") {
+        resolution.event = { ...await generateEvent(resolution.event, true), expiresAt: resolution.event.expiresAt };
+      }
     }
     const result = await this.repository.processSnapshot({
       snapshot: latest,
       at: now.toISOString(),
       anomalies: evaluation.anomalies,
       events,
+      divisionPending: transitionPlan.pending,
+      divisionResolutions: transitionPlan.resolutions,
       expectedPreviousId: previous?.id ?? null,
       ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES
     });
     if (result.stale) throw new Error("Club snapshot changed concurrently.");
+    if (this.provider.name === "ea" && (previous?.snapshot.division !== latest.division
+      || previous?.snapshot.divisionSource !== latest.divisionSource
+      || previous?.snapshot.promotions !== latest.promotions || previous?.snapshot.relegations !== latest.relegations)) {
+      this.options.logger?.info({
+        source: CURRENT_DIVISION_ENDPOINT, rawDivision: latest.divisionObservation?.rawDivision ?? latest.division ?? null,
+        normalizedDivision: normalizeDivision(latest.division)?.name ?? null,
+        valid: Boolean(normalizeDivision(latest.division)), previousDivision: previous?.snapshot.division ?? null,
+        promotionsBefore: previous?.snapshot.promotions ?? null, promotionsAfter: latest.promotions ?? null,
+        relegationsBefore: previous?.snapshot.relegations ?? null, relegationsAfter: latest.relegations ?? null
+      }, "Division observation changed");
+    }
+    if (this.provider.name === "ea" && latest.divisionSource === CURRENT_DIVISION_ENDPOINT
+      && previous?.snapshot.divisionSource !== CURRENT_DIVISION_ENDPOINT) {
+      this.options.logger?.info({ source: CURRENT_DIVISION_ENDPOINT, rawDivision: latest.division }, "Silent division baseline established");
+    }
+    for (const pending of transitionPlan.pending) {
+      this.options.logger?.info({ eventId: pending.eventId, previousDivision: pending.previousDivision, deadline: pending.deadlineAt }, "Division transition pending; verification deferred");
+    }
+    for (const resolution of transitionPlan.resolutions) {
+      this.options.logger?.info({ eventId: resolution.eventId, reason: resolution.reason, state: resolution.state },
+        resolution.state === "verified" ? "Division transition verified" : "Division transition withheld");
+    }
     return { events: result.events, queued: result.queued, latest, anomalies: evaluation.anomalies };
   }
 
@@ -662,10 +734,29 @@ export class PollMatchesJob {
   }
 
   private async currentDivision(): Promise<number | undefined> {
-    const provider = this.provider as Partial<{ getCurrentDivision(clubName: string): Promise<number | undefined> }>;
+    if (this.divisionAttempted) return this.divisionValue;
+    this.divisionAttempted = true;
+    const provider = this.provider as Partial<Pick<EaProvider, "getCurrentDivision" | "getDivisionObservation">>;
     try {
-      return await provider.getCurrentDivision?.(this.env.CLUB_NAME);
+      if (this.provider.name === "ea" && provider.getDivisionObservation) {
+        const observation = await provider.getDivisionObservation(this.env.CLUB_NAME);
+        this.divisionObservation = observation;
+        if (!observation.valid) {
+          this.options.logger?.warn({ source: observation.source, rawDivision: observation.rawDivision ?? null }, "Current division observation is invalid");
+          return undefined;
+        }
+        this.divisionValue = observation.rawDivision;
+      } else {
+        const rawDivision = await provider.getCurrentDivision?.(this.env.CLUB_NAME);
+        this.divisionValue = normalizeDivision(rawDivision)?.rawValue;
+        if (this.provider.name === "ea") this.divisionObservation = { source: CURRENT_DIVISION_ENDPOINT,
+          observedAt: new Date().toISOString(), rawDivision, valid: this.divisionValue !== undefined };
+      }
+      return this.divisionValue;
     } catch {
+      if (this.provider.name === "ea") this.divisionObservation = { source: CURRENT_DIVISION_ENDPOINT,
+        observedAt: new Date().toISOString(), valid: false, error: "lookup_failed" };
+      this.options.logger?.warn({ source: CURRENT_DIVISION_ENDPOINT }, "Current division lookup failed");
       return undefined;
     }
   }

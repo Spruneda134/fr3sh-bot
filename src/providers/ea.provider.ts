@@ -1,5 +1,6 @@
 import type { ClubsProvider } from "./provider.interface.js";
 import type { ClubSnapshot, CompetitionType, EaMemberStats, Match, PlayerMatchStats } from "../types/index.js";
+import { normalizeDivision } from "../divisions/divisions.js";
 
 interface EaProviderOptions {
   baseUrl: string;
@@ -162,8 +163,13 @@ export interface ClubVerification {
   reason?: string;
 }
 
-function sanitize(text: string, max = 200): string {
-  return text.replace(/\s+/g, " ").replace(/(token|secret|key|authorization)["':=\s]+[^\s",}]+/gi, "$1=[redacted]").slice(0, max);
+export const CURRENT_DIVISION_ENDPOINT = "currentSeasonLeaderboard/search";
+
+export interface DivisionObservation {
+  source: string;
+  observedAt: string;
+  rawDivision?: number;
+  valid: boolean;
 }
 
 export class EaProvider implements ClubsProvider {
@@ -234,12 +240,27 @@ export class EaProvider implements ClubsProvider {
     return { verified: true, identity };
   }
 
-  /** Current division from the all-time leaderboard search (matched by exact club ID). */
+  async getDivisionObservation(clubName: string, source = CURRENT_DIVISION_ENDPOINT): Promise<DivisionObservation> {
+    if (source !== CURRENT_DIVISION_ENDPOINT && source !== "allTimeLeaderboard/search") {
+      throw new Error("Unsupported division leaderboard source.");
+    }
+    const payload = await this.getJson(source, { clubName });
+    if (!Array.isArray(payload)) throw new Error(`EA ${source} did not return a leaderboard list.`);
+    const matches = payload.map(record).filter((item) => item && String(item.clubId) === this.options.clubId);
+    if (matches.length !== 1) throw new Error(`EA ${source} did not return exactly one matching club.`);
+    const raw = matches[0]?.currentDivision;
+    const rawDivision = typeof raw === "string" && !/^-?\d+(?:\.\d+)?$/.test(raw.trim()) ? undefined : num(raw);
+    return { source, observedAt: new Date().toISOString(), rawDivision, valid: Boolean(normalizeDivision(rawDivision)) };
+  }
+
+  /** Current-season division for the exact club ID; unsupported values are unavailable. */
   async getCurrentDivision(clubName: string): Promise<number | undefined> {
-    const payload = await this.getJson("allTimeLeaderboard/search", { clubName });
-    if (!Array.isArray(payload)) return undefined;
-    const entry = payload.map(record).find((item) => item && String(item.clubId) === this.options.clubId);
-    return num(entry?.currentDivision);
+    const observation = await this.getDivisionObservation(clubName);
+    if (!observation.valid) {
+      this.options.logger?.warn({ source: observation.source, rawDivision: observation.rawDivision }, "EA current division is unavailable or unsupported");
+      return undefined;
+    }
+    return observation.rawDivision;
   }
 
   async getRecentMatches(): Promise<Match[]> {
@@ -282,9 +303,11 @@ export class EaProvider implements ClubsProvider {
     try {
       const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
       if (!response.ok) {
-        const excerpt = sanitize(await response.text().catch(() => ""));
-        this.options.logger?.warn({ url: url.toString(), status: response.status, excerpt }, "EA request failed");
-        throw new EaHttpError(response.status, url.toString(), excerpt);
+        const safeUrl = new URL(url);
+        safeUrl.username = "";
+        safeUrl.password = "";
+        this.options.logger?.warn({ url: safeUrl.toString(), status: response.status }, "EA request failed");
+        throw new EaHttpError(response.status, safeUrl.toString(), "");
       }
       return await response.json();
     } finally {

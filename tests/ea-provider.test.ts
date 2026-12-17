@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EaProvider, mapMemberStats, mapPlayerStats } from "../src/providers/ea.provider.js";
 import { collectInspectReport, renderInspectReport } from "../src/diagnostics/inspect-club.js";
+import { divisionName } from "../src/divisions/divisions.js";
 
 const options = { baseUrl: "https://proclubs.ea.com/api/fc", clubId: "55725", platform: "common-gen5" };
 
@@ -86,8 +87,46 @@ describe("EaProvider club identity and stats", () => {
   });
 
   it("reads currentDivision only for the exact club ID", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => json([{ clubId: "1", currentDivision: "5" }, { clubId: "55725", currentDivision: "2" }])));
-    expect(await new EaProvider(options).getCurrentDivision("Fr3sh FC")).toBe(2);
+    const fetchMock = vi.fn(async (url: URL) => {
+      expect(url.pathname).toContain("currentSeasonLeaderboard/search");
+      return json([{ clubId: "1", currentDivision: "5" }, { clubId: "55725", currentDivision: "3" }]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    expect(divisionName(await new EaProvider(options).getCurrentDivision("Fr3sh FC"))).toBe("Division 2");
+    expect(fetchMock.mock.calls[0]![0].toString()).toContain("currentSeasonLeaderboard/search");
+  });
+
+  it("rejects ambiguous or malformed leaderboard matches and unsupported values", async () => {
+    const provider = new EaProvider(options);
+    for (const payload of [null, {}, [], [{ clubId: "1", currentDivision: "3" }], [{ clubId: "55725" }, { clubId: "55725" }]]) {
+      vi.stubGlobal("fetch", vi.fn(async () => json(payload)));
+      await expect(provider.getCurrentDivision("Fr3sh FC")).rejects.toThrow();
+    }
+    for (const value of ["7", "0", "-1", "3.5", "", null, "bad", "0x3", "3e0"]) {
+      vi.stubGlobal("fetch", vi.fn(async () => json([{ clubId: "55725", currentDivision: value }])));
+      expect(await provider.getCurrentDivision("Fr3sh FC")).toBeUndefined();
+    }
+  });
+
+  it("keeps all-time comparison separate from current-season division and lifetime counters", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: URL) => {
+      if (url.pathname.endsWith("clubs/overallStats")) return json([{ clubId: "55725", promotions: "26", relegations: "19" }]);
+      return json([{ clubId: "55725", currentDivision: url.pathname.includes("allTime") ? "7" : "3" }]);
+    }));
+    const provider = new EaProvider(options);
+    expect(await provider.getCurrentDivision("Fr3sh FC")).toBe(3);
+    expect(await provider.getDivisionObservation("Fr3sh FC", "allTimeLeaderboard/search")).toMatchObject({ rawDivision: 7, valid: false });
+    expect(await provider.getClub()).toMatchObject({ promotions: 26, relegations: 19 });
+  });
+
+  it("reports an HTTP rejection without trying another source", async () => {
+    const fetchMock = vi.fn(async (_url: URL) => {
+      void _url;
+      return new Response("Forbidden", { status: 403 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(new EaProvider(options).getCurrentDivision("Fr3sh FC")).rejects.toMatchObject({ status: 403 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -134,6 +173,22 @@ describe("mapPlayerStats", () => {
 });
 
 describe("inspect report", () => {
+  it("reports the observed source and disagreement without using the all-time value", async () => {
+    const provider = new EaProvider(options);
+    vi.stubGlobal("fetch", vi.fn(async (url: URL) => {
+      if (url.pathname.endsWith("clubs/info")) return json({ "55725": { clubId: 55725, name: "Fr3sh FC" } });
+      if (url.pathname.endsWith("clubs/overallStats")) return json([{ clubId: "55725" }]);
+      if (url.pathname.endsWith("clubs/matches")) return json([]);
+      return json([{ clubId: "55725", currentDivision: url.pathname.includes("allTime") ? "7" : "3" }]);
+    }));
+    const report = await collectInspectReport(provider, { clubId: "55725", platform: "common-gen5", clubName: "Fr3sh FC" });
+    const text = renderInspectReport(report);
+    expect(text).toContain("Division 2 (raw EA 3)");
+    expect(text).toContain("currentSeasonLeaderboard/search");
+    expect(text).toContain("current-season raw 3, all-time raw 7");
+    expect(report.currentDivision).toBe(3);
+  });
+
   it("orders matches newest first, limits to five, and renders missing stats as a dash", async () => {
     const matches = Array.from({ length: 7 }, (_, i) => ({
       id: String(i), completedAt: `2026-12-0${i + 1}T10:00:00.000Z`, opponentName: `Opp${i}`, clubScore: 1, opponentScore: 0,
@@ -208,14 +263,16 @@ describe("EaProvider request construction", () => {
     await expect(new EaProvider(options).getRecentMatches()).rejects.toThrow(/invalid match/);
   });
 
-  it("reports sanitized URL, status and a bounded excerpt on HTTP errors", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("bad request ".repeat(100), { status: 400 })));
+  it("reports HTTP errors without logging credentials or response bodies", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("authorization: Bearer private-token", { status: 400 })));
     const warn = vi.fn();
-    const result = await new EaProvider({ ...options, logger: { warn } }).check();
+    const result = await new EaProvider({ ...options, baseUrl: "https://user:password@proclubs.ea.com/api/fc", logger: { warn } }).check();
     expect(result.ok).toBe(false);
     expect(result.detail).toContain("HTTP 400");
     expect(result.detail).toContain("clubIds=55725");
     expect(result.detail.length).toBeLessThan(500);
+    expect(result.detail).not.toMatch(/password|private-token/);
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ status: 400 }), "EA request failed");
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/password|private-token/);
   });
 });

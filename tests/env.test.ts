@@ -23,5 +23,14 @@ describe("environment configuration", () => {
       MATCH_RESULT_GRAPHICS_ENABLED: false,
       GRAPHICS_FALLBACK_TO_TEXT: false
     });
+
+  });
+
+  it("validates the bounded division verification window", () => {
+    expect(loadEnv({}).DIVISION_TRANSITION_VERIFICATION_MINUTES).toBe(30);
+    expect(loadEnv({ DIVISION_TRANSITION_VERIFICATION_MINUTES: "45" }).DIVISION_TRANSITION_VERIFICATION_MINUTES).toBe(45);
+    for (const value of ["0", "-1", "1.5", "1441", "invalid"]) {
+      expect(() => loadEnv({ DIVISION_TRANSITION_VERIFICATION_MINUTES: value })).toThrow();
+    }
   });
 });

@@ -5,6 +5,16 @@ export interface ClubSnapshot {
   clubId: string;
   name: string;
   division?: number;
+  divisionSource?: string;
+  divisionObservedAt?: string;
+  divisionCalendar?: string;
+  divisionObservation?: {
+    source: string;
+    observedAt: string;
+    rawDivision?: number;
+    valid: boolean;
+    error?: string;
+  };
   season?: number;
   gamesPlayed?: number;
   leagueMatches?: number;

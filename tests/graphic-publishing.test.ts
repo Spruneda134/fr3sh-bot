@@ -241,9 +241,12 @@ describe("queue worker graphics integration", () => {
 
   it("falls back to text when the graphic fails and fallback is on", async () => {
     const { service } = attachment({ scopes: ["tweet.write"] });
-    const { worker, publish } = await setup({ graphics: service, fallback: true });
+    const { worker, publish, repository } = await setup({ graphics: service, fallback: true });
     expect((await worker.processOne())?.status).toBe("published");
     expect(publish).toHaveBeenCalledWith("Fr3sh FC beat Rivals FC 3-1.", undefined);
+    expect((await repository.getDivisionDiagnostics()).graphics).toMatchObject({
+      publishedFallback: 1, publishedTextOnly: 1, recentFallbackReasons: ["authorization:missing_scope"]
+    });
   });
 
   it("holds the post without publishing when fallback is off", async () => {

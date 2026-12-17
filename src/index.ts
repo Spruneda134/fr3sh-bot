@@ -5,6 +5,7 @@ import { MockProvider } from "./providers/mock.provider.js";
 import { JsonProvider } from "./providers/json.provider.js";
 import { EaProvider } from "./providers/ea.provider.js";
 import { createProductionRepository } from "./database/factory.js";
+import { RepositoryError } from "./database/repository.js";
 import { PollMatchesJob } from "./jobs/poll-matches.job.js";
 import { TwitterPublisher } from "./twitter/publisher.js";
 import { QueueWorker } from "./queue/queue.worker.js";
@@ -15,6 +16,7 @@ import { characterOverrides } from "./services/ea-members.js";
 import { GraphicsService } from "./graphics/graphics.service.js";
 import { MatchGraphicAttachmentService } from "./graphics/attachment.service.js";
 import { XMediaUploader } from "./twitter/media.js";
+import { disabledDivisionDirections } from "./services/division-transitions.js";
 
 async function main() {
   const env = loadEnv();
@@ -47,7 +49,7 @@ async function main() {
     provider = new MockProvider();
   }
 
-  const pollJob = new PollMatchesJob(provider, repository, env);
+  const pollJob = new PollMatchesJob(provider, repository, env, { logger });
   const publisher = new TwitterPublisher(oauthTokens, {
     clientId: env.X_CLIENT_ID,
     clientSecret: env.X_CLIENT_SECRET,
@@ -121,6 +123,15 @@ async function main() {
   const scheduleQueue = () => {
     if (stopping) return;
     queueTimer = setTimeout(async () => {
+      try {
+        const expired = await track(repository.expireDivisionTransitions(new Date().toISOString(), disabledDivisionDirections(env)));
+        for (const transition of expired) logger.info({ ...transition },
+          transition.state === "expired" ? "Division transition verification timed out" : "Division transition withheld");
+      } catch (error) {
+        logger.error({ errorType: error instanceof Error ? error.name : "unknown",
+          ...(error instanceof RepositoryError ? { operation: error.operation, code: error.code } : {}) },
+        "Could not finalize expired division transitions");
+      }
       try {
         const item = await track(queueWorker.processOne());
         if (item) logger.info({ queueId: item.id, status: item.status }, "Publishing queue processed");

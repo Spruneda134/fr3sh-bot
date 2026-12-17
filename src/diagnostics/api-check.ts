@@ -48,6 +48,8 @@ export interface ApiCheckDependencies {
 export const requiredDatabaseTables = [
   "clubs",
   "club_snapshots",
+  "division_transitions",
+  "division_observations",
   "matches",
   "players",
   "player_match_stats",

@@ -21,6 +21,11 @@ export interface QueueItem {
   xTweetId?: string;
 }
 
+export interface GraphicDecision {
+  outcome: "ready" | "not_applicable" | "fallback" | "required";
+  reason?: string;
+}
+
 export interface QueuedEvent {
   event: DetectedEvent;
   publicCopyVersion: number;
@@ -85,6 +90,58 @@ export interface ProcessSnapshotInput {
   /** Id of the newest snapshot the evaluation was based on; a mismatch means another writer got there first. */
   expectedPreviousId?: string | null;
   ttlMinutes?: number;
+  divisionPending?: PendingDivisionTransition[];
+  divisionResolutions?: DivisionTransitionResolution[];
+}
+
+export interface PendingDivisionTransition {
+  eventId: string;
+  clubId: string;
+  direction: "promotion" | "relegation";
+  previousDivision: number;
+  previousObservedAt: string;
+  previousSnapshotId: string;
+  source: string;
+  promotionsBefore: number;
+  promotionsAfter: number;
+  relegationsBefore: number;
+  relegationsAfter: number;
+  detectedAt: string;
+  deadlineAt: string;
+  coverageGap: boolean;
+  seasonBoundary: boolean;
+  seasonCalendarConfigured: boolean;
+  seasonCalendar: string;
+  event: EventWithText;
+  state: "pending" | "verified" | "expired" | "ambiguous";
+  resolvedAt?: string;
+  reason?: string;
+}
+
+export interface DivisionTransitionResolution {
+  eventId: string;
+  state: "verified" | "ambiguous";
+  at: string;
+  reason?: string;
+  event: EventWithText;
+}
+
+export interface DivisionFinalization {
+  eventId: string;
+  state: "expired" | "ambiguous";
+  reason: "verification_timeout" | "graphics_disabled";
+}
+
+export interface DivisionDiagnostics {
+  current: { at: string; snapshot: Pick<ClubSnapshot, "division" | "divisionSource" | "divisionObservation"> } | null;
+  lastValid: { at: string; snapshot: Pick<ClubSnapshot, "division" | "divisionSource"> } | null;
+  graphics: {
+    publishedWithGraphic: number;
+    publishedFallback: number;
+    publishedTextOnly: number;
+    unrecordedPublished: number;
+    recentFallbackReasons: Array<string | null>;
+  };
 }
 
 export interface CompleteMatchInput {
@@ -257,6 +314,7 @@ export interface BotRepository {
   claimTweet(options: ClaimOptions): Promise<ClaimResult>;
   getQueuedEvent(queueId: string, workerId: string): Promise<QueuedEvent | null>;
   markPublishStarted(queueId: string, workerId: string): Promise<boolean>;
+  recordGraphicDecision(queueId: string, workerId: string, decision: GraphicDecision): Promise<boolean>;
   completeTweet(queueId: string, workerId: string, tweetId: string): Promise<boolean>;
   failTweet(queueId: string, workerId: string, input: FailTweetInput): Promise<boolean>;
   acquireLock(name: string, holder: string, ttlSeconds: number): Promise<boolean>;
@@ -270,6 +328,10 @@ export interface BotRepository {
    * Returns stale=true, writing nothing, when a newer snapshot already exists than the one evaluated.
    */
   processSnapshot(input: ProcessSnapshotInput): Promise<{ saved: boolean; stale: boolean; events: number; queued: number }>;
+  recordDivisionObservation(snapshot: ClubSnapshot): Promise<void>;
+  getDivisionTransitions(): Promise<PendingDivisionTransition[]>;
+  expireDivisionTransitions(now: string, disabledDirections?: Array<"promotion" | "relegation">): Promise<DivisionFinalization[]>;
+  getDivisionDiagnostics(): Promise<DivisionDiagnostics>;
   getRecords(): Promise<RecordRow[]>;
   upsertRecord(input: RecordUpdate): Promise<boolean>;
   getCareerStats(): Promise<CareerStatsRow[]>;

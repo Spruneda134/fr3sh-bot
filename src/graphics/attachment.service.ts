@@ -94,7 +94,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     // An unverified transition is a not-applicable condition, never a failure, so the text announcement still publishes.
     const transition = divisionEvent ? divisionGraphicTransition(event) : undefined;
     if (divisionEvent && !transition) return { status: "not_applicable", reason: "division_transition_unverified" };
-    logger?.info({ queueId, eventType: event.type }, "Graphic-eligible announcement detected");
+    logger?.info({ queueId, eventId: event.id, eventType: event.type }, "Graphic-eligible announcement detected");
 
     const cached = this.uploads.get(queueId);
     if (cached && cached.expiresAt - this.now > REUSE_MARGIN_MS) {
@@ -113,6 +113,7 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     const authorization = await this.verifyAuthorization();
     if (authorization) return this.fail(queueId, "authorization", authorization, true, "missing_scope");
 
+    logger?.info({ queueId, eventId: event.id }, "Graphic rendering started");
     const rendered = transition ? await this.renderDivision(transition) : await this.render(matchForGraphic!);
     if ("failure" in rendered) {
       return rendered.skip
@@ -191,8 +192,8 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
       const image = await this.deps.graphics.renderDivisionMovement({ direction: transition.direction, previous: transition.previous, next: transition.next });
       this.deps.logger?.info({ durationMs: Date.now() - started, bytes: image.length }, "Division graphic rendered");
       return { image };
-    } catch (error) {
-      return { failure: error instanceof Error ? `Graphic rendering failed: ${error.message}` : "Graphic rendering failed." };
+    } catch {
+      return { failure: "Graphic rendering failed." };
     }
   }
 
@@ -203,8 +204,8 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
       if (!rendered) return { failure: "match_not_graphic_eligible", skip: true };
       this.deps.logger?.info({ durationMs: Date.now() - started, bytes: rendered.image.length }, "Graphic rendered");
       return { image: rendered.image };
-    } catch (error) {
-      return { failure: error instanceof Error ? `Graphic rendering failed: ${error.message}` : "Graphic rendering failed." };
+    } catch {
+      return { failure: "Graphic rendering failed." };
     }
   }
 

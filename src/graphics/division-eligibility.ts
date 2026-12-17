@@ -27,6 +27,7 @@ export function divisionGraphicTransition(event: DetectedEvent): DivisionGraphic
   const verified = verifiedTransition(claim.divisionTransition);
   if (!verified || verified.transition.direction !== direction) return undefined;
   const { evidence } = verified.transition;
+  if (evidence.source !== "observed") return undefined;
   const counter = direction === "promotion" ? "promotions" : "relegations";
   if (evidence.counter !== counter || claim.metric !== counter) return undefined;
   if (evidence.counterAfter !== claim.value || evidence.counterBefore !== claim.previous || evidence.counterAfter - evidence.counterBefore !== 1) return undefined;

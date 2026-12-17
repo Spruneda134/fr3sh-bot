@@ -53,6 +53,7 @@ Run these migrations **manually**, in order, in the Supabase SQL editor (nothing
 8. `20261214020000_player_debut_evidence.sql` - adds the read-only player appearance evidence RPC. Apply after migration 7 before starting the updated worker.
 9. `20261214030000_queue_publication_validation.sql` - adds the claimed-event lookup used for publication-time checks and prevents an empty roster from establishing the debut baseline. Apply after migration 8 before starting a worker with those checks.
 10. `20261214040000_reliability_v111.sql` - replaces the member-state reader with a numeric, single-row revision lookup and adds reporting, missing-result detection and reserved-capacity queue claims. Stop the worker and wait for in-flight publishing before applying; then deploy the matching worker. It does not reset or rewrite historical data.
+11. `20261217000000_division_transitions_v122.sql` - adds restricted durable division observations and transition state, a nullable queue graphic-decision column and RPCs for atomic snapshot/finalization, deadline expiry and diagnostics. Existing rows are not rewritten or backfilled. The previous worker continues using its original RPCs; it cannot use the new workflow. Apply after migration 10 and before deploying V1.2.2.
 
 ### Announcement policy
 
@@ -237,15 +238,23 @@ The `GRAPHICS_ENABLED`, `MATCH_RESULT_GRAPHICS_ENABLED`, and `GRAPHICS_FALLBACK_
 
 **Division names.** EA's identifiers are offset from the in-game names: raw `1` is the Elite Division, `2` is Division 1, `3` Division 2, `4` Division 3, `5` Division 4 and `6` Division 5 (matching EA's `divisioncrest1`–`divisioncrest6` badges; sources: [fc27-clubs-api](https://github.com/1erkandogan/fc27-clubs-api/blob/main/docs/endpoints.md), [assets](https://1erkandogan.github.io/fc27-clubs-api/assets/)). Raw `7` and any other value are unknown: no name, badge or graphic is produced and no Division 6/7 is invented. Snapshots keep raw values; `src/divisions/divisions.ts` is the only place that converts them, and normalizing an already-normalized division is a no-op. Earlier versions printed raw values as division names ("Division 5" for raw 5, which is Division 4); announcements, fact sheets, validation numbers and `bot:inspect-club` now use the normalized names.
 
-**Verified transition.** Detection still comes only from the promotion/relegation counters. When an event is detected, a `divisionTransition` (raw previous and new division, counter before/after, source `observed` or `inferred_adjacent`, timestamps) is stored inside the claim in the event data, so no migration is needed and a delayed post always shows the move as it was at detection time. It is stored only when all of these hold:
+**Division source.** Current division is read from `currentSeasonLeaderboard/search`, matched by exact club ID; promotion and relegation counts remain sourced from `clubs/overallStats`. `bot:inspect-club` compares the all-time leaderboard for diagnostics only. A source disagreement does not make the all-time value a fallback. The current-season value matched Fr3sh FC's in-game Division 2 at one observation, but its timeliness and accuracy are not guaranteed. Missing or unsupported current values are unavailable rather than replaced with a historical value.
+
+The first current-season observation establishes a silent source baseline in the existing snapshot data. Historical values, counters, matches and published events are not rewritten. A legacy snapshot is not trusted as the previous current-season observation for a graphic, even if its raw value is supported.
+
+**Verified transition.** Detection still comes only from the promotion/relegation counters. A verified `divisionTransition` stores observed raw previous and new divisions, counter values and timestamps in the event claim. The graphic uses these immutable values, not the current division at publishing time. It is stored only when all of these hold:
 
 - the counter rose by exactly one and the opposite counter did not rise;
 - the previous snapshot is consistent and the destination is a supported division;
 - the move is one step (promotion lowers the raw value by one, relegation raises it by one);
-- the previous division was observed in the preceding snapshot, or, if it was never recorded, the single adjacent step is inferred and no older snapshot contradicts it;
+- both divisions were actually observed; for EA, both observations must use the current-season source;
 - there was no coverage gap, recent failure, recovery or unreconciled match gap since the previous snapshot, and no verified `SEASON_CALENDAR` boundary lies between them.
 
-Several promotions or relegations discovered after an outage, both counters moving, a division change without a counter change (including a season reset such as Elite to Division 5), unknown values such as raw `7`, and events stored before this feature all stay text-only. EA does not expose the season, so without a `SEASON_CALENDAR` a reset is recognised only structurally (a non-adjacent change, or no counter change).
+Several promotions or relegations discovered after an outage, both counters moving, unknown values such as raw `7`, and events without verified transitions stay text-only. A division change by itself never creates an event. EA does not expose a trustworthy season identifier. Without a verified `SEASON_CALENDAR`, even an adjacent counter-correlated change could span an unknown season boundary; the system cannot eliminate that risk.
+
+**Delayed verification.** When live publishing and graphics are enabled for the relevant direction and a single counter increases while the trusted division is unchanged or unavailable, the snapshot and a pending transition are committed together. `DIVISION_TRANSITION_VERIFICATION_MINUTES` is an integer from 1 to 1440, default 30. The original deadline and text-only fallback survive restarts. A later adjacent current-season observation with unchanged counters finalizes one event with the observed transition. An adjacent division observation that precedes the counter may also be correlated within the window, provided no conflicting change, outage or season boundary intervenes. For example, raw 4 / promotions 26, then raw 4 / promotions 27, then raw 3 / promotions 27 produces one Division 3 to Division 2 promotion event.
+
+The deadline task runs independently of EA polling on the queue-check schedule; after a database outage it retries when storage is available. Timeout finalizes the original counter event without a division, using its original detection-based announcement expiry. A further movement, contradiction, season boundary, calendar change, or coverage gap invalidates the transition and finalizes text-only. Other announcements and queue processing continue; disabled direction graphics do not cause a verification delay. This is conservative and may forgo a graphic when the endpoints are delayed or evidence is incomplete.
 
 **Flags.** `PROMOTION_GRAPHICS_ENABLED` and `RELEGATION_GRAPHICS_ENABLED` both default to `false` and are independent. They also require `GRAPHICS_ENABLED=true`, a live (non-dry-run) bot and the `media` scope. Match-result graphics are unaffected.
 
@@ -255,7 +264,9 @@ Several promotions or relegations discovered after an outage, both counters movi
 npm run bot:preview-graphics -- --divisions
 ```
 
-**Production activation.** Deploy (the image copies `src/assets/graphics/divisions`), review the previews, then set `PROMOTION_GRAPHICS_ENABLED=true` and/or `RELEGATION_GRAPHICS_ENABLED=true` with `GRAPHICS_ENABLED=true`. No migration is needed and old events are never requeued. To turn it off, set the flags to `false`.
+**Production activation.** After review, stop the old worker and wait for in-flight work to finish; apply migration 11 manually, set the desired flags and optional window, then deploy the matching image (which copies `src/assets/graphics/divisions`). Check `bot:status` before resuming normal operation. Do not initialize a new baseline. Old events, including `club-promotion:26`, are not requeued. To turn graphics off, set their flags to `false`.
+
+`bot:inspect-club` performs read-only primary and all-time lookups; its all-time comparison is not retained as a worker observation. `bot:status` shows persisted current and last valid observations, freshness, pending deadlines and outcomes. Graphic counts include only newly recorded decisions, not independent X attachment readback; older publications are explicitly counted as unrecorded, not assumed to be text-only. Successful technical fallbacks record a reason; an unverified transition remains not applicable and does not invoke technical-failure fallback.
 
 ### Publishing graphics to X
 
@@ -291,6 +302,7 @@ Official references: [media upload](https://docs.x.com/x-api/media/upload-media)
 - `npm run bot:seed` - load recent matches into isolated memory without events
 - `npm run bot:init-baseline` - dry-run plan for the historical baseline (`-- --confirm` writes it to Supabase)
 - `npm run bot:check-api` - verify Supabase, X OAuth, and FC data-provider integrations
+- `npm run bot:inspect-club` - read-only EA club, division-source comparison, and match inspection
 - `npm run bot:preview-graphics` - read-only fixture graphics; add `-- --live` to preview up to five provider matches, or `-- --divisions` for the ten promotion/relegation fixtures
 - `npm run bot:status` - read-only persisted state and queue/match counts from Supabase
 - `npm run bot:simulate` - generate a fixture event preview

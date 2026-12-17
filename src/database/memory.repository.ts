@@ -9,9 +9,13 @@ import type {
   ClaimOptions,
   ClaimResult,
   CompleteMatchInput,
+  DivisionDiagnostics,
+  DivisionFinalization,
   EventWithText,
   FailTweetInput,
+  GraphicDecision,
   PersistedState,
+  PendingDivisionTransition,
   ProcessSnapshotInput,
   QueueItem,
   RecordRow,
@@ -43,6 +47,9 @@ export class MemoryRepository implements BotRepository {
   readonly sessions = new Map<string, GamingSession>();
   readonly locks = new Map<string, { holder: string; expiresAt: number }>();
   readonly snapshots: Array<{ id: string; snapshot: ClubSnapshot; at: string; baseline: boolean; anomalies: string[] }> = [];
+  readonly divisionTransitions = new Map<string, PendingDivisionTransition>();
+  readonly divisionObservations: Array<{ at: string; snapshot: ClubSnapshot }> = [];
+  readonly graphicDecisions = new Map<string, GraphicDecision>();
   readonly records = new Map<string, { value: number; matchId?: string }>();
   private eaPolls: Array<{ at: string; input: EaMemberPollInput }> = [];
   private eaIdentities: EaMemberState["identities"] = [];
@@ -280,6 +287,12 @@ export class MemoryRepository implements BotRepository {
     return true;
   }
 
+  async recordGraphicDecision(queueId: string, workerId: string, decision: GraphicDecision) {
+    if (!this.owned(queueId, workerId)) return false;
+    this.graphicDecisions.set(queueId, structuredClone(decision));
+    return true;
+  }
+
   async completeTweet(queueId: string, workerId: string, tweetId: string) {
     const item = this.owned(queueId, workerId);
     if (!item) return false;
@@ -332,6 +345,16 @@ export class MemoryRepository implements BotRepository {
   async processSnapshot(input: ProcessSnapshotInput) {
     const latestId = this.snapshots[this.snapshots.length - 1]?.id ?? null;
     if (input.expectedPreviousId !== undefined && input.expectedPreviousId !== latestId) return { saved: false, stale: true, events: 0, queued: 0 };
+    for (const resolution of input.divisionResolutions ?? []) {
+      const current = this.divisionTransitions.get(resolution.eventId);
+      if (!current || current.state !== "pending" || (resolution.state === "verified" && resolution.at >= current.deadlineAt)) {
+        return { saved: false, stale: true, events: 0, queued: 0 };
+      }
+      if (resolution.event.id !== resolution.eventId) throw new Error("Division event identity mismatch.");
+    }
+    for (const pending of input.divisionPending ?? []) {
+      if (this.divisionTransitions.has(pending.eventId)) throw new Error("Division transition already exists.");
+    }
     let events = 0;
     let queued = 0;
     for (const event of input.events) {
@@ -340,6 +363,16 @@ export class MemoryRepository implements BotRepository {
       events++;
       if (stored.queued) queued++;
     }
+    for (const pending of input.divisionPending ?? []) {
+      if (!this.events.has(pending.eventId)) this.divisionTransitions.set(pending.eventId, structuredClone(pending));
+    }
+    for (const resolution of input.divisionResolutions ?? []) {
+      const pending = this.divisionTransitions.get(resolution.eventId)!;
+      const stored = this.storeEvent(resolution.event, input.ttlMinutes);
+      if (stored.stored) events++;
+      if (stored.queued) queued++;
+      this.divisionTransitions.set(resolution.eventId, { ...pending, state: resolution.state, resolvedAt: resolution.at, reason: resolution.reason });
+    }
     this.snapshots.push({
       id: String(this.snapshots.length + 1),
       snapshot: structuredClone(input.snapshot),
@@ -347,7 +380,54 @@ export class MemoryRepository implements BotRepository {
       baseline: latestId === null,
       anomalies: [...(input.anomalies ?? [])]
     });
+    await this.recordDivisionObservation(input.snapshot);
     return { saved: true, stale: false, events, queued };
+  }
+
+  async recordDivisionObservation(snapshot: ClubSnapshot): Promise<void> {
+    const observation = snapshot.divisionObservation;
+    if (!observation) return;
+    if (this.divisionObservations.some(item => item.at === observation.observedAt
+      && item.snapshot.divisionObservation?.source === observation.source)) return;
+    this.divisionObservations.push({ at: observation.observedAt, snapshot: structuredClone(snapshot) });
+  }
+
+  async getDivisionTransitions(): Promise<PendingDivisionTransition[]> {
+    return structuredClone([...this.divisionTransitions.values()]);
+  }
+
+  async expireDivisionTransitions(now: string, disabledDirections: Array<"promotion" | "relegation"> = []): Promise<DivisionFinalization[]> {
+    const expired: DivisionFinalization[] = [];
+    for (const [id, pending] of this.divisionTransitions) {
+      if (pending.state !== "pending" || (pending.deadlineAt > now && !disabledDirections.includes(pending.direction))) continue;
+      this.storeEvent(pending.event);
+      const timedOut = pending.deadlineAt <= now;
+      this.divisionTransitions.set(id, { ...pending, state: timedOut ? "expired" : "ambiguous", resolvedAt: now,
+        reason: timedOut ? "verification_timeout" : "graphics_disabled" });
+      expired.push({ eventId: id, state: timedOut ? "expired" : "ambiguous",
+        reason: timedOut ? "verification_timeout" : "graphics_disabled" });
+    }
+    return expired;
+  }
+
+  async getDivisionDiagnostics(): Promise<DivisionDiagnostics> {
+    const observations = [...this.divisionObservations].sort((a, b) => b.at.localeCompare(a.at));
+    const current = observations[0] ?? this.snapshots.at(-1);
+    const last = observations.find(s => s.snapshot.divisionObservation?.valid
+      && s.snapshot.divisionObservation.source === "currentSeasonLeaderboard/search")
+      ?? [...this.snapshots].reverse().find(s => s.snapshot.divisionSource === "currentSeasonLeaderboard/search"
+      && typeof s.snapshot.division === "number" && Number.isInteger(s.snapshot.division) && s.snapshot.division >= 1 && s.snapshot.division <= 6);
+    return {
+      current: current ? { snapshot: current.snapshot, at: current.at } : null,
+      lastValid: last ? { snapshot: last.snapshot, at: last.at } : null,
+      graphics: {
+        publishedWithGraphic: this.published.filter(p => this.graphicDecisions.get(p.queueId)?.outcome === "ready").length,
+        publishedFallback: this.published.filter(p => this.graphicDecisions.get(p.queueId)?.outcome === "fallback").length,
+        publishedTextOnly: this.published.filter(p => ["fallback", "not_applicable"].includes(this.graphicDecisions.get(p.queueId)?.outcome ?? "")).length,
+        unrecordedPublished: this.published.filter(p => !this.graphicDecisions.has(p.queueId)).length,
+        recentFallbackReasons: this.published.map(p => this.graphicDecisions.get(p.queueId)).filter(d => d?.outcome === "fallback").map(d => d?.reason ?? null).slice(-20)
+      }
+    };
   }
 
   async getRecords(): Promise<RecordRow[]> {

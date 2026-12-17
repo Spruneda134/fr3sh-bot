@@ -51,6 +51,8 @@ export interface TransitionContext {
   outage?: boolean;
   /** A verified season boundary lies between the previous snapshot and now. */
   seasonBoundary?: boolean;
+  /** Require both observed divisions to come from this source, rather than a legacy snapshot. */
+  requiredDivisionSource?: string;
   now?: string;
 }
 
@@ -140,11 +142,13 @@ export function evaluateSnapshot(input: {
     const after = latest[counter];
     const last = history[0]!;
     if (context.outage || context.seasonBoundary) return undefined;
+    if (context.requiredDivisionSource && (last.snapshot.divisionSource !== context.requiredDivisionSource
+      || latest.divisionSource !== context.requiredDivisionSource)) return undefined;
     if (deltas[counter] !== 1 || before === undefined || after !== before + 1) return undefined;
-    if ((deltas[opposite] ?? 0) > 0 || result.anomalies.includes(opposite) || result.anomalies.includes(counter)) return undefined;
+    if ((deltas[opposite] ?? 0) > 0 || result.anomalies.length > 0) return undefined;
     // The delta must be measured against the immediately preceding, consistent snapshot.
     if (last.anomalies.length > 0 || last.snapshot[counter] !== before) return undefined;
-    if (last.snapshot[opposite] !== undefined && latest[opposite] !== undefined && last.snapshot[opposite] !== latest[opposite]) return undefined;
+    if (!valid(last.snapshot[opposite]) || !valid(latest[opposite]) || last.snapshot[opposite] !== latest[opposite]) return undefined;
     const destination = normalizeDivision(latest.division);
     if (!destination) return undefined;
     const evidence = { counter, counterBefore: before, counterAfter: after, previousSnapshotAt: last.at, detectedAt: context.now } as const;
@@ -153,11 +157,7 @@ export function evaluateSnapshot(input: {
       if (!isAdjacentTransition(direction, observed, destination.rawValue)) return undefined;
       return { direction, previousDivision: observed, newDivision: destination.rawValue, evidence: { ...evidence, source: "observed" } };
     }
-    // The previous division was never recorded: infer the single adjacent step, unless any older snapshot contradicts it.
-    const inferred = direction === "promotion" ? destination.rawValue + 1 : destination.rawValue - 1;
-    if (!isAdjacentTransition(direction, inferred, destination.rawValue)) return undefined;
-    if (history.some(s => s.snapshot.division !== undefined && s.snapshot.division !== inferred)) return undefined;
-    return { direction, previousDivision: inferred, newDivision: destination.rawValue, evidence: { ...evidence, source: "inferred_adjacent" } };
+    return undefined;
   };
 
   const milestoneClaims: AchievementClaim[] = [];

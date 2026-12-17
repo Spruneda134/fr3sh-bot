@@ -1,4 +1,4 @@
-import type { EaProvider, ClubVerification } from "../providers/ea.provider.js";
+import { CURRENT_DIVISION_ENDPOINT, type EaProvider, type ClubVerification, type DivisionObservation } from "../providers/ea.provider.js";
 import type { ClubSnapshot, Match, PlayerMatchStats } from "../types/index.js";
 import { divisionName } from "../divisions/divisions.js";
 
@@ -8,6 +8,8 @@ export interface InspectReport {
   expectedClubName: string;
   verification?: ClubVerification;
   currentDivision?: number;
+  divisionObservation?: DivisionObservation;
+  allTimeDivisionObservation?: DivisionObservation;
   club?: ClubSnapshot;
   matches?: Match[];
   errors: Record<string, string>;
@@ -21,7 +23,7 @@ function message(error: unknown): string {
 }
 
 export async function collectInspectReport(
-  provider: Pick<EaProvider, "verifyClub" | "getCurrentDivision" | "getClub" | "getRecentMatches">,
+  provider: Pick<EaProvider, "verifyClub" | "getCurrentDivision" | "getClub" | "getRecentMatches"> & Partial<Pick<EaProvider, "getDivisionObservation">>,
   target: { clubId: string; platform: string; clubName: string },
   limit = 5
 ): Promise<InspectReport> {
@@ -37,9 +39,21 @@ export async function collectInspectReport(
     report.errors.identity = message(error);
   }
   try {
-    report.currentDivision = await provider.getCurrentDivision(target.clubName);
+    if (provider.getDivisionObservation) {
+      report.divisionObservation = await provider.getDivisionObservation(target.clubName);
+      if (report.divisionObservation.valid) report.currentDivision = report.divisionObservation.rawDivision;
+    } else {
+      report.currentDivision = await provider.getCurrentDivision(target.clubName);
+    }
   } catch (error) {
     report.errors.division = message(error);
+  }
+  if (provider.getDivisionObservation) {
+    try {
+      report.allTimeDivisionObservation = await provider.getDivisionObservation(target.clubName, "allTimeLeaderboard/search");
+    } catch (error) {
+      report.errors.allTimeDivision = message(error);
+    }
   }
   try {
     report.club = await provider.getClub();
@@ -109,7 +123,17 @@ export function renderInspectReport(report: InspectReport): string {
     : `Status:    NOT VERIFIED${verification?.reason ? ` — ${verification.reason}` : report.errors.identity ? ` — ${report.errors.identity}` : ""}`);
   const label = (raw: number | undefined) => raw === undefined ? MISSING : `${divisionName(raw) ?? "unrecognised"} (raw EA ${raw})`;
   out.push(`Division:  current ${label(report.currentDivision)}, best ${label(report.club?.highestDivision)}   Season: ${MISSING} (not exposed by the API)`);
+  const observation = report.divisionObservation;
+  out.push(`Current division source: ${CURRENT_DIVISION_ENDPOINT}`);
+  if (observation) {
+    out.push(`Division observation: raw ${show(observation.rawDivision)}, ${observation.valid ? "valid" : "unavailable or unsupported"}, at ${observation.observedAt}`);
+    const allTime = report.allTimeDivisionObservation;
+    if (allTime && observation.rawDivision !== undefined && allTime.rawDivision !== undefined && observation.rawDivision !== allTime.rawDivision) {
+      out.push(`Leaderboard disagreement: current-season raw ${observation.rawDivision}, all-time raw ${allTime.rawDivision} (diagnostic only)`);
+    }
+  }
   if (report.errors.division) out.push(`Division lookup failed: ${report.errors.division}`);
+  if (report.errors.allTimeDivision) out.push(`All-time comparison failed: ${report.errors.allTimeDivision}`);
 
   heading("OVERALL STATISTICS (clubs/overallStats)");
   if (report.club) {
