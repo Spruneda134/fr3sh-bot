@@ -20,6 +20,8 @@ const WINDOW_MS = 15 * 60_000;
 export class IncidentManager {
   private readonly failures = new Map<string, number[]>();
   private readonly lastReportedAt = new Map<string, number>();
+  private readonly lastRecoveryCheckAt = new Map<string, number>();
+  private readonly evaluations = new Map<string, Promise<void>>();
   private queueBacklogSince?: number;
 
   constructor(
@@ -38,17 +40,11 @@ export class IncidentManager {
       this.options.logger?.warn({ errorType: error instanceof Error ? error.name : "unknown" }, "API metric persistence failed");
     }
 
-    const key = `${metric.service}:${metric.operation}`;
-    if (!metric.success) {
-      const recent = (this.failures.get(key) ?? []).filter(at => this.now().getTime() - at <= WINDOW_MS);
-      recent.push(this.now().getTime());
-      this.failures.set(key, recent);
-    }
     const serviceKey = `${metric.service}:all`;
     if (!metric.success) {
       const recent = (this.failures.get(serviceKey) ?? []).filter(at => this.now().getTime() - at <= WINDOW_MS);
       recent.push(this.now().getTime());
-      this.failures.set(serviceKey, recent);
+      this.failures.set(serviceKey, recent.slice(-this.env.INCIDENT_EA_FAILURE_THRESHOLD));
     }
     const failures = this.failures.get(serviceKey)?.length ?? 0;
     if (metric.service === "ea" && !metric.success && failures >= this.env.INCIDENT_EA_FAILURE_THRESHOLD) {
@@ -84,7 +80,8 @@ export class IncidentManager {
     if ((metric.service === "x" || metric.service === "x_media") && metric.status === 429) {
       const limited = this.failures.get(`${metric.service}:rate_limited`) ?? [];
       limited.push(this.now().getTime());
-      this.failures.set(`${metric.service}:rate_limited`, limited.filter(at => this.now().getTime() - at <= WINDOW_MS));
+      this.failures.set(`${metric.service}:rate_limited`, limited.filter(at => this.now().getTime() - at <= WINDOW_MS)
+        .slice(-this.env.INCIDENT_RATE_LIMIT_THRESHOLD));
       if ((this.failures.get(`${metric.service}:rate_limited`)?.length ?? 0) >= this.env.INCIDENT_RATE_LIMIT_THRESHOLD) {
         await this.report({
           category: "x_rate_limit", severity: "warning", title: "X API rate limiting sustained", service: "X API",
@@ -121,7 +118,7 @@ export class IncidentManager {
       const key = "graphics:failure";
       const recent = (this.failures.get(key) ?? []).filter(at => this.now().getTime() - at <= WINDOW_MS);
       recent.push(this.now().getTime());
-      this.failures.set(key, recent);
+      this.failures.set(key, recent.slice(-this.env.INCIDENT_GRAPHICS_FAILURE_THRESHOLD));
       if (recent.length >= this.env.INCIDENT_GRAPHICS_FAILURE_THRESHOLD) {
         await this.report({
           category: "graphics_failure", severity: "warning", title: "Repeated graphic preparation failures",
@@ -228,12 +225,27 @@ export class IncidentManager {
 
   private async report(signal: IncidentSignal & { diagnostics?: Record<string, unknown> }): Promise<void> {
     if (!this.repository.upsertIncident) return;
+    const active = this.evaluations.get(signal.fingerprint);
+    if (active) {
+      await active;
+      return this.report(signal);
+    }
     const at = this.now().toISOString();
     const last = this.lastReportedAt.get(signal.fingerprint) ?? 0;
     if (this.now().getTime() - last < 60_000) return;
     this.lastReportedAt.set(signal.fingerprint, this.now().getTime());
+    const evaluation = this.persistReport(signal, at);
+    this.evaluations.set(signal.fingerprint, evaluation);
     try {
-      const incident = await this.repository.upsertIncident({
+      await evaluation;
+    } finally {
+      this.evaluations.delete(signal.fingerprint);
+    }
+  }
+
+  private async persistReport(signal: IncidentSignal & { diagnostics?: Record<string, unknown> }, at: string): Promise<void> {
+    try {
+      const incident = await this.repository.upsertIncident!({
         clubId: this.env.CLUB_ID,
         fingerprint: signal.fingerprint,
         category: signal.category,
@@ -246,6 +258,7 @@ export class IncidentManager {
         diagnostics: signal.diagnostics,
         at
       });
+      this.lastRecoveryCheckAt.delete(signal.fingerprint);
       if (this.env.NOTIFICATIONS_ENABLED && severityRank(signal.severity) >= severityRank(this.env.NOTIFICATION_MIN_SEVERITY)) {
         await this.enqueue(incident, "incident");
       }
@@ -257,11 +270,29 @@ export class IncidentManager {
   private async resolve(category: string, fingerprintSuffix: string, description: string): Promise<void> {
     const fingerprint = incidentFingerprint(this.env.CLUB_ID, category, fingerprintSuffix);
     if (!this.repository.getIncidents || !this.repository.resolveIncident) return;
+    const active = this.evaluations.get(fingerprint);
+    if (active) {
+      await active;
+      return this.resolve(category, fingerprintSuffix, description);
+    }
+    const last = this.lastRecoveryCheckAt.get(fingerprint);
+    if (last !== undefined && this.now().getTime() - last < 60_000) return;
+    this.lastRecoveryCheckAt.set(fingerprint, this.now().getTime());
+    const evaluation = this.persistResolution(fingerprint, description);
+    this.evaluations.set(fingerprint, evaluation);
     try {
-      const existing = (await this.repository.getIncidents(false)).find(item => item.fingerprint === fingerprint);
+      await evaluation;
+    } finally {
+      this.evaluations.delete(fingerprint);
+    }
+  }
+
+  private async persistResolution(fingerprint: string, description: string): Promise<void> {
+    try {
+      const existing = (await this.repository.getIncidents!(false)).find(item => item.fingerprint === fingerprint);
       if (!existing) return;
       const at = this.now().toISOString();
-      await this.repository.resolveIncident(fingerprint, at);
+      await this.repository.resolveIncident!(fingerprint, at);
       this.lastReportedAt.delete(fingerprint);
       if (this.env.NOTIFICATIONS_ENABLED) {
         const history = await this.repository.getNotifications?.();

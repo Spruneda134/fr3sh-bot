@@ -3,8 +3,20 @@ import type { ApiMetricUpdate } from "./metrics.js";
 export type MetricSink = (metric: ApiMetricUpdate) => Promise<void> | void;
 
 const SUPABASE_TELEMETRY_RPCS = new Set([
-  "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics"
+  "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics",
+  "bot_save_worker_health", "bot_get_worker_health",
+  "bot_upsert_incident", "bot_resolve_incident", "bot_get_incidents",
+  "bot_enqueue_notification", "bot_claim_notification", "bot_complete_notification",
+  "bot_fail_notification", "bot_get_notifications"
 ]);
+
+export function boundedFetch(fetcher: typeof fetch, timeoutMs: number): typeof fetch {
+  return (input, init) => {
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return fetcher(input, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  };
+}
 
 export function instrumentFetch(
   fetcher: typeof fetch,

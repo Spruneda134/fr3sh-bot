@@ -45,7 +45,7 @@ export class ExternalHeartbeatMonitor {
   }
 
   async tick(progress: WorkerHeartbeatProgress): Promise<boolean> {
-    if (this.stopped || !this.options.enabled || !this.options.production || this.options.dryRun || !this.options.url || progress.stopping) return false;
+    if (this.activeRequest || this.stopped || !this.options.enabled || !this.options.production || this.options.dryRun || !this.options.url || progress.stopping) return false;
     const now = this.options.now?.() ?? Date.now();
     const queueGraceMs = Math.max(60_000, this.options.queueIntervalSeconds * 3_000);
     const queueProgressing = progress.lastQueueCycleAt !== undefined

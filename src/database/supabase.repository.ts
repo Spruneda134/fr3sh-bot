@@ -34,10 +34,6 @@ import {
 import type { ApiMetricBucket, NotificationOutboxItem, OperationalIncident, WorkerHealthRecord } from "../observability/types.js";
 import type { ApiMetricUpdate } from "../observability/metrics.js";
 
-const TELEMETRY_RPC_NAMES = new Set([
-  "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics"
-]);
-
 export interface RpcClient {
   rpc(fn: string, args: Record<string, unknown>): PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>;
 }
@@ -57,51 +53,21 @@ type Json = Record<string, unknown>;
  */
 export class SupabaseRepository implements BotRepository {
   readonly kind = "supabase" as const;
-  private metricObserver?: (metric: ApiMetricUpdate) => Promise<void> | void;
 
   constructor(private readonly client: RpcClient, private readonly club: ClubIdentity) {}
 
-  setMetricObserver(observer: (metric: ApiMetricUpdate) => Promise<void> | void): void {
-    this.metricObserver = observer;
-  }
-
   private async call<T = Json>(operation: string, params: Json = {}): Promise<T> {
-    const started = Date.now();
-    let success = false;
-    let timeout = false;
     let result;
     try {
       result = await this.client.rpc(operation, { p: { club_id: this.club.id, ...params } });
     } catch (error) {
-      timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-      this.observeOperation(operation, false, undefined, timeout, started);
       throw new RepositoryError(error instanceof Error ? error.message : "Database request failed", operation);
     }
     if (result.error) {
-      this.observeOperation(operation, false, undefined, false, started);
       if (result.error.message.includes("BASELINE_REQUIRED")) throw new BaselineRequiredError();
       throw new RepositoryError(result.error.message, operation, result.error.code);
     }
-    success = true;
-    if (success) this.observeOperation(operation, true, undefined, false, started);
     return result.data as T;
-  }
-
-  private observeOperation(operation: string, success: boolean, status: number | undefined, timeout: boolean, startedAt: number): void {
-    if (!this.metricObserver || TELEMETRY_RPC_NAMES.has(operation)) return;
-    try {
-      void Promise.resolve(this.metricObserver({
-        service: "supabase",
-        operation,
-        success,
-        status,
-        timeout,
-        latencyMs: Date.now() - startedAt,
-        at: new Date().toISOString()
-      })).catch(() => undefined);
-    } catch {
-      // Observability must not affect database operations.
-    }
   }
 
   async ping() {

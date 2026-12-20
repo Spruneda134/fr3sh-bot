@@ -1,0 +1,369 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadEnv } from "../src/config/env.js";
+import { SupabaseRepository } from "../src/database/supabase.repository.js";
+import { main } from "../src/index.js";
+import {
+  createObservabilityRuntime,
+  boundedFetch,
+  ExternalHeartbeatMonitor,
+  instrumentSupabaseFetch,
+  MetricDispatcher,
+  NotificationProcessor
+} from "../src/observability/index.js";
+import { createTestDatabase } from "./helpers/pglite.js";
+
+const CLUB = { id: "common-gen5:runtime", externalClubId: "runtime", name: "Test", platform: "common-gen5" };
+const logger = { warn: vi.fn() };
+
+function config(overrides: Record<string, string> = {}) {
+  return loadEnv({
+    NODE_ENV: "production", LOG_LEVEL: "silent", CLUB_ID: CLUB.externalClubId, CLUB_PLATFORM: CLUB.platform,
+    SUPABASE_URL: "https://project.invalid", SUPABASE_SECRET_KEY: "test-secret",
+    FC_DATA_PROVIDER: "mock", DRY_RUN: "false", BOT_ENABLED: "false",
+    NOTIFICATIONS_ENABLED: "true", RESEND_API_KEY: "test-key",
+    NOTIFICATION_FROM_EMAIL: "bot@example.com", NOTIFICATION_TO_EMAILS: "admin@example.com",
+    HEALTHCHECKS_ENABLED: "true", HEALTHCHECKS_PING_URL: "https://heartbeat.invalid/ping",
+    ...overrides
+  });
+}
+
+describe("production observability wiring", () => {
+  let ctx: Awaited<ReturnType<typeof createTestDatabase>>;
+  let calls: string[];
+  let fetcher: typeof fetch;
+
+  beforeAll(async () => { ctx = await createTestDatabase(); }, 60_000);
+  beforeEach(async () => {
+    await ctx.reset();
+    calls = [];
+    logger.warn.mockClear();
+    fetcher = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.hostname === "heartbeat.invalid") {
+        calls.push("heartbeat");
+        return new Response(null, { status: 200 });
+      }
+      if (url.hostname !== "project.invalid") throw new Error("Unexpected external request in isolated test");
+      const name = url.pathname.split("/").pop() ?? "";
+      calls.push(name);
+      if (!name.startsWith("bot_") || typeof init?.body !== "string") throw new Error("Unexpected database request");
+      const result = await ctx.client.rpc(name, JSON.parse(init.body) as Record<string, unknown>);
+      return new Response(JSON.stringify(result.error ?? result.data), {
+        status: result.error ? 400 : 200,
+        headers: { "content-type": "application/json" }
+      });
+    };
+    const seed = new SupabaseRepository(ctx.client, CLUB);
+    await seed.ensureClub();
+    await seed.initializeBaseline({ matches: [] });
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("bounds ordinary business requests and excludes every internal operational RPC from instrumentation", async () => {
+    const runtime = createObservabilityRuntime(config(), { fetcher, logger });
+    await Promise.all(Array.from({ length: 100 }, () => runtime.repository.ping()));
+    await runtime.dispatcher?.flush();
+    expect(calls.filter(name => name === "bot_ping")).toHaveLength(100);
+    expect(calls.filter(name => name === "bot_record_api_metric")).toHaveLength(100);
+    expect(calls.filter(name => name === "bot_get_incidents")).toHaveLength(1);
+    expect(calls.length).toBeLessThanOrEqual(201);
+
+    calls.length = 0;
+    await runtime.operationalRepository.getIncidents();
+    await runtime.operationalRepository.getNotifications();
+    await runtime.operationalRepository.getApiMetrics("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+    await runtime.dispatcher?.flush();
+    expect(calls).toEqual(["bot_get_incidents", "bot_get_notifications", "bot_get_api_metrics"]);
+    await runtime.dispatcher?.stop();
+  });
+
+  it("does not instrument operational RPCs even if the business client calls them", async () => {
+    const sink = vi.fn();
+    const raw = vi.fn(async () => new Response(null, { status: 204 }));
+    const instrumented = instrumentSupabaseFetch(raw, sink);
+    const internal = [
+      "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics",
+      "bot_save_worker_health", "bot_get_worker_health", "bot_upsert_incident", "bot_resolve_incident",
+      "bot_get_incidents", "bot_enqueue_notification", "bot_claim_notification",
+      "bot_complete_notification", "bot_fail_notification", "bot_get_notifications"
+    ];
+    for (const name of internal) await instrumented(`https://project.invalid/rest/v1/rpc/${name}`);
+    expect(raw).toHaveBeenCalledTimes(internal.length);
+    expect(sink).not.toHaveBeenCalled();
+    await instrumented("https://project.invalid/rest/v1/rpc/bot_ping");
+    expect(sink).toHaveBeenCalledTimes(1);
+  });
+
+  it("creates and resolves an incident and processes both notifications without recursive activity", async () => {
+    const runtime = createObservabilityRuntime(config(), { fetcher, logger });
+    const send = vi.fn(async () => ({ accepted: true, messageId: "test-message" }));
+    const processor = new NotificationProcessor(runtime.operationalRepository, {
+      workerId: "test-worker", maxAttempts: 3, maxPerDay: 20, cooldownMinutes: 0,
+      provider: { send }, onMetric: runtime.metricSink
+    });
+    runtime.metricSink?.({ service: "x", operation: "oauth.refresh", success: false, status: 401, latencyMs: 1 });
+    await runtime.dispatcher?.flush();
+    expect((await processor.processOne())?.status).toBe("accepted");
+    await runtime.dispatcher?.flush();
+    await runtime.incidentManager?.signal("x_recovered");
+    expect((await processor.processOne())?.status).toBe("accepted");
+    await runtime.dispatcher?.flush();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect((await runtime.operationalRepository.getIncidents(true))[0]?.status).toBe("resolved");
+    console.log("Incident and recovery workflow request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
+    expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(4);
+    expect(calls.length).toBeLessThanOrEqual(20);
+    await runtime.dispatcher?.stop();
+  });
+
+  it("coalesces concurrent recovery checks and caps pending metric work", async () => {
+    const runtime = createObservabilityRuntime(config(), { fetcher, logger });
+    await Promise.all(Array.from({ length: 100 }, () => runtime.incidentManager?.signal("database_recovered")));
+    expect(calls.filter(name => name === "bot_get_incidents")).toHaveLength(1);
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const slow = { recordMetric: vi.fn(async () => { await blocked; }) };
+    const dispatcher = new MetricDispatcher(slow, logger, 3);
+    for (let i = 0; i < 100; i++) dispatcher.record({ service: "ea", operation: "test", success: true, latencyMs: 1 });
+    expect(slow.recordMetric).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalled();
+    release();
+    await dispatcher.flush();
+    expect(slow.recordMetric).toHaveBeenCalledTimes(4);
+    await runtime.dispatcher?.stop();
+  });
+
+  it("does not perform operational database requests when observability is disabled", async () => {
+    const runtime = createObservabilityRuntime(config({ OBSERVABILITY_ENABLED: "false" }), { fetcher, logger });
+    await runtime.repository.ping();
+    expect(runtime.incidentManager).toBeUndefined();
+    expect(runtime.dispatcher).toBeUndefined();
+    expect(calls).toEqual(["bot_ping"]);
+  });
+
+  it("bounds and isolates failed telemetry persistence", async () => {
+    const isolatedFetch = fetcher;
+    const failingMetrics: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_record_api_metric")) {
+        calls.push("bot_record_api_metric");
+        return new Response(JSON.stringify({ message: "simulated failure" }), { status: 400, headers: { "content-type": "application/json" } });
+      }
+      return isolatedFetch(input, init);
+    };
+    const runtime = createObservabilityRuntime(config(), { fetcher: failingMetrics, logger });
+    await Promise.all(Array.from({ length: 10 }, () => runtime.repository.ping()));
+    await runtime.dispatcher?.flush();
+    expect(calls.filter(name => name === "bot_ping")).toHaveLength(10);
+    expect(calls.filter(name => name === "bot_record_api_metric")).toHaveLength(10);
+    expect(calls.filter(name => name === "bot_get_incidents")).toHaveLength(1);
+    expect(calls.length).toBe(21);
+    expect(logger.warn).toHaveBeenCalled();
+    await runtime.dispatcher?.stop();
+  });
+
+  it("does not recursively observe failed incident persistence", async () => {
+    const isolatedFetch = fetcher;
+    const failingIncidents: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_upsert_incident")) {
+        calls.push("bot_upsert_incident");
+        return new Response(JSON.stringify({ message: "simulated failure" }), { status: 400, headers: { "content-type": "application/json" } });
+      }
+      return isolatedFetch(input, init);
+    };
+    const runtime = createObservabilityRuntime(config(), { fetcher: failingIncidents, logger });
+    await Promise.all(Array.from({ length: 100 }, () => runtime.incidentManager?.signal("x_auth_required")));
+    await runtime.dispatcher?.flush();
+    expect(calls).toEqual(["bot_upsert_incident"]);
+    expect(logger.warn).toHaveBeenCalled();
+    await runtime.dispatcher?.stop();
+  });
+
+  it("aborts stalled internal fetches at the configured deadline", async () => {
+    const stalled: typeof fetch = async (_input, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+    await expect(boundedFetch(stalled, 10)("https://project.invalid/rest/v1/rpc/bot_get_incidents")).rejects.toThrow("aborted");
+  });
+
+  it("keeps a prolonged idle production worker bounded while notification and heartbeat timers run", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({ env: config(), fetcher, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false });
+    expect(worker).toBeDefined();
+    calls.length = 0;
+    try {
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(25);
+      expect(calls.filter(name => name === "bot_claim_notification").length).toBeLessThanOrEqual(21);
+      expect(calls.filter(name => name === "heartbeat").length).toBeGreaterThan(0);
+      console.log("10-minute idle worker request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
+      expect(calls.length).toBeLessThanOrEqual(300);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("bounds an active polling worker with an unresolved incident and delivers its alert once", async () => {
+    const seed = new SupabaseRepository(ctx.client, CLUB);
+    await seed.saveState({ mode: "ACTIVE", lastDetectedMatchAt: new Date().toISOString() });
+    const runtime = createObservabilityRuntime(config({ BOT_ENABLED: "true" }), { fetcher, logger });
+    await runtime.incidentManager?.signal("x_auth_required");
+    await runtime.dispatcher?.stop();
+    calls.length = 0;
+    const send = vi.fn(async () => ({ accepted: true, messageId: "test-message" }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({ env: config({ BOT_ENABLED: "true" }), fetcher, notificationProvider: { send }, installSignalHandlers: false });
+    expect(worker).toBeDefined();
+    calls.length = 0;
+    try {
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      console.log("10-minute active worker request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(25);
+      expect(calls.filter(name => name === "bot_claim_notification").length).toBeLessThanOrEqual(22);
+      expect(calls.length).toBeLessThanOrEqual(450);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("detects an EA outage and sends incident and recovery notifications through the worker lifecycle", async () => {
+    let recovered = false;
+    const isolatedFetch = fetcher;
+    const withEa: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.hostname !== "ea.invalid") return isolatedFetch(input, init);
+      calls.push("ea");
+      if (!recovered) return new Response("unavailable", { status: 503 });
+      const body = url.pathname.includes("/matches") ? []
+        : url.pathname.includes("/members/") ? { members: [] } : { gamesPlayed: 0 };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const sent: string[] = [];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({
+      env: config({
+        FC_DATA_PROVIDER: "ea", FC_API_BASE_URL: "https://ea.invalid/api/fc",
+        INACTIVE_POLL_INTERVAL_MINUTES: "1", ACTIVE_POLL_INTERVAL_MINUTES: "1", PEAK_POLL_INTERVAL_MINUTES: "1"
+      }),
+      fetcher: withEa,
+      notificationProvider: { send: async item => { sent.push(item.notificationType); return { accepted: true, messageId: "test-message" }; } },
+      installSignalHandlers: false
+    });
+    expect(worker).toBeDefined();
+    calls.length = 0;
+    try {
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(sent).toEqual(["incident"]);
+      console.log("First 4 minutes of EA outage:", calls.length, "requests;", calls.filter(name => name === "ea").length, "EA attempts");
+      recovered = true;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      console.log("14-minute EA outage/recovery request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
+      expect(sent).toEqual(["incident", "recovery"]);
+      expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(56);
+      expect(calls.length).toBeLessThanOrEqual(1000);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("keeps operational loops inactive in the production lifecycle when observability is disabled", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({
+      env: config({ OBSERVABILITY_ENABLED: "false", HEALTHCHECKS_ENABLED: "false" }),
+      fetcher, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false
+    });
+    expect(worker).toBeDefined();
+    calls.length = 0;
+    try {
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_record_api_metric"
+        || name === "bot_save_worker_health" || name === "bot_claim_notification" || name === "bot_status")).toEqual([]);
+      expect(calls.length).toBeLessThanOrEqual(14);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("stops the live worker heartbeat and persists lock loss without recursive activity", async () => {
+    let loseLock = false;
+    const isolatedFetch = fetcher;
+    const withLockLoss: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (loseLock && url.hostname === "project.invalid" && url.pathname.endsWith("/bot_acquire_lock")) {
+        calls.push("bot_acquire_lock");
+        return new Response(JSON.stringify({ acquired: false }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return isolatedFetch(input, init);
+    };
+    const oldExitCode = process.exitCode;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({ env: config(), fetcher: withLockLoss, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false });
+    expect(worker).toBeDefined();
+    calls.length = 0;
+    try {
+      loseLock = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await worker?.shutdown("TEST");
+      const incidents = await new SupabaseRepository(ctx.client, CLUB).getIncidents();
+      expect(incidents.map(item => item.category)).toContain("worker_lock_lost");
+      expect(calls.filter(name => name === "heartbeat")).toHaveLength(0);
+      expect(calls.filter(name => name === "bot_acquire_lock")).toHaveLength(1);
+      expect(calls.length).toBeLessThan(30);
+    } finally {
+      process.exitCode = oldExitCode;
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("does not overlap worker lock renewal if a request stalls", async () => {
+    let block = false;
+    let release!: (response: Response) => void;
+    const isolatedFetch = fetcher;
+    const stallRenewal: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (block && url.hostname === "project.invalid" && url.pathname.endsWith("/bot_acquire_lock")) {
+        calls.push("bot_acquire_lock");
+        return new Promise<Response>(resolve => { release = resolve; });
+      }
+      return isolatedFetch(input, init);
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({ env: config(), fetcher: stallRenewal, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false });
+    expect(worker).toBeDefined();
+    calls.length = 0;
+    try {
+      block = true;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(calls.filter(name => name === "bot_acquire_lock")).toHaveLength(1);
+      expect(calls.filter(name => name === "heartbeat").length).toBeLessThanOrEqual(1);
+    } finally {
+      release(new Response(JSON.stringify({ acquired: true }), { status: 200, headers: { "content-type": "application/json" } }));
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("does not overlap heartbeat requests", async () => {
+    let finish!: (response: Response) => void;
+    const fetchPending = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const now = Date.now();
+    const monitor = new ExternalHeartbeatMonitor({
+      enabled: true, production: true, dryRun: false, url: "https://heartbeat.invalid/ping",
+      intervalSeconds: 1, queueIntervalSeconds: 15, fetcher: fetchPending
+    });
+    const progress = { lockOwned: true, lastLockConfirmedAt: now, lastQueueCycleAt: now, stopping: false };
+    const first = monitor.tick(progress);
+    expect(await monitor.tick(progress)).toBe(false);
+    expect(fetchPending).toHaveBeenCalledTimes(1);
+    finish(new Response(null, { status: 200 }));
+    expect(await first).toBe(true);
+    monitor.stop();
+  });
+});

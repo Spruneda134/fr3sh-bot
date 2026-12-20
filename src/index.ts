@@ -1,10 +1,11 @@
 import pino from "pino";
 import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { loadEnv } from "./config/env.js";
+import type { Env } from "./config/env.js";
 import { MockProvider } from "./providers/mock.provider.js";
 import { JsonProvider } from "./providers/json.provider.js";
 import { EaProvider } from "./providers/ea.provider.js";
-import { createProductionRepository } from "./database/factory.js";
 import { RepositoryError } from "./database/repository.js";
 import { PollMatchesJob } from "./jobs/poll-matches.job.js";
 import { WeeklyRecapJob } from "./jobs/weekly-recap.job.js";
@@ -20,57 +21,40 @@ import { XMediaUploader } from "./twitter/media.js";
 import { disabledDivisionDirections } from "./services/division-transitions.js";
 import { AiGenerator } from "./generation/ai.generator.js";
 import {
-  IncidentManager,
   instrumentFetch,
-  instrumentSupabaseFetch,
+  createObservabilityRuntime,
   NotificationProcessor,
   ResendNotificationProvider,
   classifyWorkerHealth,
   ExternalHeartbeatMonitor
 } from "./observability/index.js";
-import type { ApiMetricUpdate } from "./observability/metrics.js";
+import type { NotificationProvider } from "./observability/notification-processor.js";
 
-async function main() {
-  const env = loadEnv();
+export async function main(options: {
+  env?: Env;
+  fetcher?: typeof fetch;
+  notificationProvider?: NotificationProvider;
+  installSignalHandlers?: boolean;
+} = {}) {
+  const env = options.env ?? loadEnv();
+  const fetcher = options.fetcher ?? fetch;
   const logger = pino({ level: env.LOG_LEVEL });
-  const metricSinkRef: { current?: (metric: ApiMetricUpdate) => Promise<void> | void } = {};
-  const instrumentedSupabaseFetch = instrumentSupabaseFetch(fetch, metric => metricSinkRef.current?.(metric));
-  const supabaseFetcher: typeof fetch = (input, init) => metricSinkRef.current
-    ? instrumentedSupabaseFetch(input, init)
-    : fetch(input, init);
-  // Production storage is always Supabase; failure to configure it is fatal, never a silent memory fallback.
-  const repository = createProductionRepository(env, supabaseFetcher);
+  const { repository, operationalRepository, operationalEnv, incidentManager, dispatcher, metricSink, supabaseFetcher } =
+    createObservabilityRuntime(env, { fetcher, logger: { warn: (fields, message) => logger.warn(fields, message) } });
   const workerId = `worker-${randomUUID()}`;
   const workerStartedAt = new Date().toISOString();
-  const operationalEnv = {
-    ...env,
-    NOTIFICATIONS_ENABLED: env.NOTIFICATIONS_ENABLED && env.NODE_ENV === "production" && !env.DRY_RUN
-  };
-  const incidentManager = new IncidentManager(repository, operationalEnv, {
-    logger: { warn: (fields, message) => logger.warn(fields, message) }
-  });
-  const pendingTelemetry = new Set<Promise<void>>();
-  const metricSink = env.OBSERVABILITY_ENABLED
-    ? (metric: ApiMetricUpdate) => {
-      const task = incidentManager.recordMetric(metric);
-      pendingTelemetry.add(task);
-      void task.then(() => pendingTelemetry.delete(task), () => pendingTelemetry.delete(task));
-      return task;
-    }
-    : undefined;
-  metricSinkRef.current = metricSink;
-  const eaFetcher = instrumentFetch(fetch, metricSink, "ea", input => {
+  const eaFetcher = instrumentFetch(fetcher, metricSink, "ea", input => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     return url.pathname.split("/").filter(Boolean).slice(-2).join(".");
   }, 10_000);
-  const xFetcher = instrumentFetch(fetch, metricSink, "x", "tweet.publish");
-  const oauthFetcher = instrumentFetch(fetch, metricSink, "x", "oauth.refresh");
-  const mediaFetcher = instrumentFetch(fetch, metricSink, "x_media", input => {
+  const xFetcher = instrumentFetch(fetcher, metricSink, "x", "tweet.publish");
+  const oauthFetcher = instrumentFetch(fetcher, metricSink, "x", "oauth.refresh");
+  const mediaFetcher = instrumentFetch(fetcher, metricSink, "x_media", input => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (url.pathname.endsWith("/media/metadata")) return "media.metadata";
     return url.searchParams.get("command") === "STATUS" ? "media.status" : "media.upload";
   });
-  const aiFetcher = instrumentFetch(fetch, metricSink, "openai", "chat.completions");
+  const aiFetcher = instrumentFetch(fetcher, metricSink, "openai", "chat.completions");
   const supabase = createSupabaseClient(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, supabaseFetcher);
   const tokenStore = supabase && env.X_TOKEN_ENCRYPTION_KEY
     ? new SupabaseOAuthTokenStore(supabase, env.X_TOKEN_ENCRYPTION_KEY)
@@ -144,7 +128,7 @@ async function main() {
     characterNameOverrides: characterOverrides(env.CHARACTER_NAME_OVERRIDES),
     workerId,
     logger,
-    onOperationalEvent: (event, details) => track(incidentManager.signal(event, details)),
+    ...(incidentManager ? { onOperationalEvent: (event, details) => track(incidentManager.signal(event, details)) } : {}),
     graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT,
     ...(env.GRAPHICS_ENABLED ? {
       graphics: new MatchGraphicAttachmentService({
@@ -168,16 +152,19 @@ async function main() {
       })
     } : {})
   });
-  const notificationProcessor = operationalEnv.NOTIFICATIONS_ENABLED
+  const notificationProcessor = incidentManager && operationalEnv.NOTIFICATIONS_ENABLED
     ? await (async () => {
-      const { Resend } = await import("resend");
-      const resend = new Resend(env.RESEND_API_KEY);
-      return new NotificationProcessor(repository, {
+      const provider = options.notificationProvider ?? await (async () => {
+        const { Resend } = await import("resend");
+        const resend = new Resend(env.RESEND_API_KEY);
+        return new ResendNotificationProvider((payload, sendOptions) => resend.emails.send(payload, sendOptions));
+      })();
+      return new NotificationProcessor(operationalRepository, {
         workerId,
         maxAttempts: env.NOTIFICATION_RETRY_MAX_ATTEMPTS,
         maxPerDay: env.NOTIFICATION_MAX_EMAILS_PER_DAY,
         cooldownMinutes: env.NOTIFICATION_COOLDOWN_MINUTES,
-        provider: new ResendNotificationProvider((payload, options) => resend.emails.send(payload, options)),
+        provider,
         onMetric: metricSink
       });
     })()
@@ -198,7 +185,7 @@ async function main() {
   let weeklyTimer: NodeJS.Timeout | undefined;
   let notificationTimer: NodeJS.Timeout | undefined;
   const heartbeat: { timer?: NodeJS.Timeout } = {};
-  const healthchecksFetcher = instrumentFetch(fetch, metricSink, "heartbeat", "healthchecks.ping", 10_000);
+  const healthchecksFetcher = instrumentFetch(fetcher, metricSink, "heartbeat", "healthchecks.ping", 10_000);
   const externalHeartbeat = new ExternalHeartbeatMonitor({
     url: env.HEALTHCHECKS_PING_URL,
     enabled: env.HEALTHCHECKS_ENABLED,
@@ -253,8 +240,8 @@ async function main() {
         loopProgress.backoffUntil = result.backoffUntil;
         loopProgress.pollStartedAt = undefined;
         if (result.newMatches > 0) loopProgress.lastSuccessfulMatchIngestionAt = new Date().toISOString();
-        if (env.FC_DATA_PROVIDER === "ea" && !result.backoffUntil) await incidentManager.signal("ea_recovered");
-        try {
+        if (env.FC_DATA_PROVIDER === "ea" && !result.backoffUntil) await incidentManager?.signal("ea_recovered");
+        if (incidentManager) try {
           const sync = await repository.getSyncState();
           if (sync.lastFullAt) loopProgress.lastSuccessfulReconciliationAt = sync.lastFullAt;
           await incidentManager.evaluateCoverageGaps(sync.gaps);
@@ -292,12 +279,12 @@ async function main() {
         if (item) {
           logger.info({ queueId: item.id, status: item.status }, "Publishing queue processed");
           if (item.status === "published") loopProgress.lastSuccessfulXPublicationAt = new Date().toISOString();
-          if (item.status === "published") await incidentManager.signal("x_recovered");
+          if (item.status === "published") await incidentManager?.signal("x_recovered");
         }
       } catch (error) {
         logger.error({ err: error }, "Publishing queue failed");
       }
-      try {
+      if (incidentManager) try {
         const now = new Date();
         const status = await repository.getStatus({
           dayStart: startOfDayInTimezone(now, env.TIMEZONE).toISOString(),
@@ -316,7 +303,6 @@ async function main() {
       loopProgress.queueStartedAt = undefined;
       loopProgress.lastQueueCycleAt = Date.now();
       loopProgress.lastSuccessfulQueueCycleAt = new Date().toISOString();
-      await saveWorkerHealth("running");
       scheduleQueue();
     }, env.QUEUE_CHECK_INTERVAL_SECONDS * 1000);
   };
@@ -328,9 +314,9 @@ async function main() {
         const result = await track(weeklyRecapJob.run());
         loopProgress.lastWeeklyEvaluationAt = new Date().toISOString();
         if (result.weekKey) {
-          await incidentManager.evaluateWeeklyReport(result);
-          const report = await repository.getWeeklyReport(result.weekKey);
-          if (report) await incidentManager.evaluateWeeklyDelay({
+          await incidentManager?.evaluateWeeklyReport(result);
+          const report = incidentManager ? await repository.getWeeklyReport(result.weekKey) : undefined;
+          if (report) await incidentManager?.evaluateWeeklyDelay({
             scheduledAt: report.scheduledAt,
             weekKey: report.weekKey,
             status: report.status
@@ -342,26 +328,27 @@ async function main() {
       } catch (error) {
         logger.error({ err: error }, "Weekly recap scheduling failed");
       }
-      await saveWorkerHealth("running");
       scheduleWeeklyRecap();
     }, 5 * 60_000);
   };
 
-  const scheduleNotifications = () => {
+  const scheduleNotifications = (delayMs = 5_000) => {
     if (stopping || !notificationProcessor) return;
     notificationTimer = setTimeout(async () => {
       try {
         const item = await track(notificationProcessor.processOne());
         if (item) logger.info({ notificationId: item.id, status: item.status }, "Operational notification processed");
+        scheduleNotifications(item ? 5_000 : 30_000);
       } catch (error) {
         logger.error({ err: error }, "Operational notification processing failed");
+        scheduleNotifications(30_000);
       }
-      scheduleNotifications();
-    }, 5_000);
+    }, delayMs);
   };
 
-  const shutdown = (signal: string) => {
-    if (stopping) return;
+  let shutdownTask: Promise<void> | undefined;
+  const shutdown = (signal: string): Promise<void> => {
+    if (shutdownTask) return shutdownTask;
     stopping = true;
     if (pollTimer) clearTimeout(pollTimer);
     if (queueTimer) clearTimeout(queueTimer);
@@ -369,17 +356,20 @@ async function main() {
     if (notificationTimer) clearTimeout(notificationTimer);
     if (heartbeat.timer) clearInterval(heartbeat.timer);
     externalHeartbeat?.stop();
-    Promise.allSettled([...inFlight, ...pendingTelemetry])
+    shutdownTask = Promise.allSettled([...inFlight, ...(dispatcher ? [dispatcher.stop()] : [])])
       .then(async () => {
         await saveWorkerHealth("stopped", { at: new Date().toISOString(), reason: signal });
         await repository.releaseLock(LOCK_NAME, workerId);
       })
       .catch(error => logger.error({ err: error }, "Failed to release worker lock"))
       .finally(() => logger.info({ signal }, "Fr3sh FC bot shutting down"));
+    return shutdownTask;
   };
 
-  process.once("SIGINT", () => shutdown("SIGINT"));
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  if (options.installSignalHandlers !== false) {
+    process.once("SIGINT", () => { void shutdown("SIGINT"); });
+    process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
+  }
 
   // Fail fast: the worker needs reachable storage, an exclusive lock, and an established baseline.
   try {
@@ -412,7 +402,7 @@ async function main() {
   }
   let lastHeartbeatAt = new Date().toISOString();
   const saveWorkerHealth = async (state: "starting" | "running" | "healthy" | "degraded" | "unhealthy" | "stopped" | "stale" | "disabled" | "unknown", shutdown?: { at: string; reason: string }) => {
-    if (!env.OBSERVABILITY_ENABLED || !repository.saveWorkerHealth) return;
+    if (!env.OBSERVABILITY_ENABLED) return;
     try {
       const healthState = state === "running"
         ? classifyWorkerHealth({
@@ -429,7 +419,7 @@ async function main() {
           publishingDegraded: false
         })
         : state;
-      await repository.saveWorkerHealth({
+      await operationalRepository.saveWorkerHealth({
         clubId: env.CLUB_ID,
         workerId,
         appVersion: "1.3.0",
@@ -465,14 +455,16 @@ async function main() {
   loopProgress.lockOwned = true;
   loopProgress.lastLockConfirmedAt = Date.now();
   await saveWorkerHealth("running");
+  let lockHeartbeatRunning = false;
   heartbeat.timer = setInterval(() => {
-    if (stopping) return;
+    if (stopping || lockHeartbeatRunning) return;
+    lockHeartbeatRunning = true;
     void track((async () => {
       try {
         if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
           loopProgress.lockOwned = false;
           logger.error("Worker lock lost; stopping to avoid overlapping workers.");
-          void incidentManager.signal("lock_lost");
+          if (incidentManager) void track(incidentManager.signal("lock_lost"));
           process.exitCode = 1;
           shutdown("LOCK_LOST");
         } else {
@@ -486,6 +478,8 @@ async function main() {
         logger.error({ err: error }, "Worker lock heartbeat failed");
         process.exitCode = 1;
         shutdown("LOCK_HEARTBEAT_FAILED");
+      } finally {
+        lockHeartbeatRunning = false;
       }
     })());
   }, 30_000);
@@ -515,12 +509,12 @@ async function main() {
     if (!initial.backoffUntil) {
       loopProgress.lastSuccessfulEaPollAt = new Date().toISOString();
       loopProgress.consecutivePollingFailures = 0;
-      if (env.FC_DATA_PROVIDER === "ea") await incidentManager.signal("ea_recovered");
+      if (env.FC_DATA_PROVIDER === "ea") await incidentManager?.signal("ea_recovered");
     } else {
       loopProgress.backoffUntil = initial.backoffUntil;
     }
     if (initial.newMatches > 0) loopProgress.lastSuccessfulMatchIngestionAt = new Date().toISOString();
-    try {
+    if (incidentManager) try {
       const sync = await repository.getSyncState();
       if (sync.lastFullAt) loopProgress.lastSuccessfulReconciliationAt = sync.lastFullAt;
       await incidentManager.evaluateCoverageGaps(sync.gaps);
@@ -538,9 +532,9 @@ async function main() {
     const weekly = await track(weeklyRecapJob.run());
     loopProgress.lastWeeklyEvaluationAt = new Date().toISOString();
     if (weekly.weekKey) {
-      await incidentManager.evaluateWeeklyReport(weekly);
-      const report = await repository.getWeeklyReport(weekly.weekKey);
-      if (report) await incidentManager.evaluateWeeklyDelay({
+      await incidentManager?.evaluateWeeklyReport(weekly);
+      const report = incidentManager ? await repository.getWeeklyReport(weekly.weekKey) : undefined;
+      if (report) await incidentManager?.evaluateWeeklyDelay({
         scheduledAt: report.scheduledAt,
         weekKey: report.weekKey,
         status: report.status
@@ -554,9 +548,12 @@ async function main() {
   scheduleQueue();
   scheduleWeeklyRecap();
   scheduleNotifications();
+  return { shutdown };
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

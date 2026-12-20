@@ -79,7 +79,7 @@ Exactly-once external X publication is not guaranteed. Ambiguous outcomes requir
 
 ## Monitoring and observability
 
-The production worker records health, hourly API metrics, incidents and notification state in Supabase. Provider metrics cover individual EA, Supabase, X publishing/OAuth, media upload, OpenAI, Resend and Healthchecks.io attempts. The API-metric persistence RPC bypasses instrumentation to avoid recursion; telemetry persistence is best effort. If Supabase is completely unavailable, the worker cannot persist its own database outage incident until connectivity returns.
+The production worker records health, hourly API metrics, incidents and notification state in Supabase. Provider metrics cover individual EA, Supabase, X publishing/OAuth, media upload, OpenAI, Resend and Healthchecks.io attempts. Internal operational database work uses a separate uninstrumented client; telemetry persistence is best effort and bounded. If Supabase is completely unavailable, the worker cannot persist its own database outage incident until connectivity returns. See [monitoring](docs/monitoring.md) for request-volume estimates and treatment of the historical incident-lookup metrics.
 
 Automatic detection uses the `INCIDENT_*` settings in `.env.example`. Signals include sustained provider failures or rate limits, X authorization and uncertain-publication outcomes, lock loss, graphics failures, queue backlogs, coverage gaps, and weekly report delays or coverage suppression. Expected backoff, empty queues, normal inactivity, successful fallbacks and weekly reports withheld only for too few eligible matches are not treated as incidents.
 
