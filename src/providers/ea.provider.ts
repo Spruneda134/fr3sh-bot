@@ -9,6 +9,7 @@ interface EaProviderOptions {
   clubName?: string;
   timeoutMs?: number;
   logger?: { warn: (obj: Record<string, unknown>, msg: string) => void };
+  fetcher?: typeof fetch;
 }
 
 export const EA_MAX_RESULT_COUNT = 10;
@@ -301,7 +302,7 @@ export class EaProvider implements ClubsProvider {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.options.timeoutMs ?? 10_000);
     try {
-      const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+      const response = await (this.options.fetcher ?? fetch)(url, { signal: controller.signal, headers: { Accept: "application/json" } });
       if (!response.ok) {
         const safeUrl = new URL(url);
         safeUrl.username = "";

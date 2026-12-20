@@ -31,6 +31,12 @@ import {
   type SyncState,
   type WeeklyReportRun
 } from "./repository.js";
+import type { ApiMetricBucket, NotificationOutboxItem, OperationalIncident, WorkerHealthRecord } from "../observability/types.js";
+import type { ApiMetricUpdate } from "../observability/metrics.js";
+
+const TELEMETRY_RPC_NAMES = new Set([
+  "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics"
+]);
 
 export interface RpcClient {
   rpc(fn: string, args: Record<string, unknown>): PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>;
@@ -51,25 +57,127 @@ type Json = Record<string, unknown>;
  */
 export class SupabaseRepository implements BotRepository {
   readonly kind = "supabase" as const;
+  private metricObserver?: (metric: ApiMetricUpdate) => Promise<void> | void;
 
   constructor(private readonly client: RpcClient, private readonly club: ClubIdentity) {}
 
+  setMetricObserver(observer: (metric: ApiMetricUpdate) => Promise<void> | void): void {
+    this.metricObserver = observer;
+  }
+
   private async call<T = Json>(operation: string, params: Json = {}): Promise<T> {
+    const started = Date.now();
+    let success = false;
+    let timeout = false;
     let result;
     try {
       result = await this.client.rpc(operation, { p: { club_id: this.club.id, ...params } });
     } catch (error) {
+      timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      this.observeOperation(operation, false, undefined, timeout, started);
       throw new RepositoryError(error instanceof Error ? error.message : "Database request failed", operation);
     }
     if (result.error) {
+      this.observeOperation(operation, false, undefined, false, started);
       if (result.error.message.includes("BASELINE_REQUIRED")) throw new BaselineRequiredError();
       throw new RepositoryError(result.error.message, operation, result.error.code);
     }
+    success = true;
+    if (success) this.observeOperation(operation, true, undefined, false, started);
     return result.data as T;
+  }
+
+  private observeOperation(operation: string, success: boolean, status: number | undefined, timeout: boolean, startedAt: number): void {
+    if (!this.metricObserver || TELEMETRY_RPC_NAMES.has(operation)) return;
+    try {
+      void Promise.resolve(this.metricObserver({
+        service: "supabase",
+        operation,
+        success,
+        status,
+        timeout,
+        latencyMs: Date.now() - startedAt,
+        at: new Date().toISOString()
+      })).catch(() => undefined);
+    } catch {
+      // Observability must not affect database operations.
+    }
   }
 
   async ping() {
     await this.call("bot_ping");
+  }
+
+  async saveWorkerHealth(health: WorkerHealthRecord) {
+    await this.call("bot_save_worker_health", { health });
+  }
+
+  async getWorkerHealth() {
+    const data = await this.call<Json>("bot_get_worker_health");
+    return data as unknown as WorkerHealthRecord[];
+  }
+
+  async recordApiMetric(metric: ApiMetricUpdate & { at?: string }) {
+    await this.call("bot_record_api_metric", { metric });
+  }
+
+  async getApiMetrics(startAt: string, endAt: string) {
+    const data = await this.call<Json>("bot_get_api_metrics", { start: startAt, end: endAt });
+    return data as unknown as ApiMetricBucket[];
+  }
+
+  async purgeApiMetrics(before: string) {
+    const data = await this.call<Json>("bot_purge_api_metrics", { before });
+    return Number(data.purged ?? 0);
+  }
+
+  async upsertIncident(input: Omit<OperationalIncident, "id" | "firstOccurrenceAt" | "latestOccurrenceAt" | "occurrenceCount"> & { at?: string }) {
+    const data = await this.call<Json>("bot_upsert_incident", { incident: input });
+    const incidents = await this.getIncidents(true);
+    return incidents.find(item => item.id === String(data.id)) ?? {
+      ...input,
+      id: String(data.id),
+      firstOccurrenceAt: input.at ?? new Date().toISOString(),
+      latestOccurrenceAt: input.at ?? new Date().toISOString(),
+      occurrenceCount: 1
+    };
+  }
+
+  async resolveIncident(fingerprint: string, at?: string) {
+    const data = await this.call<Json>("bot_resolve_incident", { fingerprint, at });
+    return Number(data.resolved ?? 0);
+  }
+
+  async getIncidents(includeResolved = false) {
+    const data = await this.call<Json>("bot_get_incidents", { includeResolved });
+    return data as unknown as OperationalIncident[];
+  }
+
+  async enqueueNotification(notification: NotificationOutboxItem) {
+    const data = await this.call<Json>("bot_enqueue_notification", { notification });
+    return Boolean(data.queued);
+  }
+
+  async claimNotification(workerId: string, leaseSeconds: number, maxPerDay: number, cooldownMinutes: number) {
+    const data = await this.call<Json>("bot_claim_notification", {
+      worker_id: workerId, lease_seconds: leaseSeconds, max_per_day: maxPerDay, cooldown_minutes: cooldownMinutes
+    });
+    return data.item ? data.item as unknown as NotificationOutboxItem : null;
+  }
+
+  async completeNotification(id: string, providerMessageId?: string) {
+    const data = await this.call<Json>("bot_complete_notification", { id, providerMessageId });
+    return Boolean(data.completed);
+  }
+
+  async failNotification(id: string, status: "retrying" | "failed" | "requires_review", nextAttemptAt: string | undefined, error: string) {
+    const data = await this.call<Json>("bot_fail_notification", { id, status, nextAttemptAt, error });
+    return Boolean(data.failed);
+  }
+
+  async getNotifications(startAt?: string) {
+    const data = await this.call<Json>("bot_get_notifications", { start: startAt });
+    return data as unknown as NotificationOutboxItem[];
   }
 
   async ensureClub() {

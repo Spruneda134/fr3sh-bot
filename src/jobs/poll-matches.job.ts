@@ -58,6 +58,8 @@ export interface PollJobOptions {
   /** Tests only: an injected OpenAI-compatible client. */
   chatClient?: ChatClient;
   logger?: { info: (fields: Record<string, unknown>, message: string) => void; warn: (fields: Record<string, unknown>, message: string) => void };
+  aiFetcher?: typeof fetch;
+  onAiUsage?: (usage: { promptTokens?: number; completionTokens?: number }) => void;
 }
 
 const EMPTY: PollOutcome = { retrieved: 0, newMatches: 0, events: 0, queued: 0 };
@@ -119,7 +121,9 @@ export class PollMatchesJob {
       const engine = new EventEngine({ postFriendlyMatches: this.env.POST_FRIENDLY_MATCHES, clubName: this.env.CLUB_NAME, performance });
       const generator = new AiGenerator(this.env.OPENAI_API_KEY, this.env.OPENAI_MODEL, this.env.AI_GENERATION_ENABLED, this.options.chatClient, 3, {
         reasoningEffort: this.env.OPENAI_REASONING_EFFORT,
-        maxCompletionTokens: this.env.OPENAI_MAX_COMPLETION_TOKENS
+        maxCompletionTokens: this.env.OPENAI_MAX_COMPLETION_TOKENS,
+        fetcher: this.options.aiFetcher,
+        onUsage: this.options.onAiUsage
       });
       const sessions = new SessionsService(this.env.ACTIVE_SESSION_TIMEOUT_MINUTES);
       const achievements = achievementConfigFromEnv(this.env);

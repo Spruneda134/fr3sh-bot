@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import type { Fetch as OpenAiFetch } from "openai/core";
 import type { DetectedEvent } from "../types/index.js";
 import { buildGenerationContext, type GenerationContext } from "./context.js";
 import { TemplateGenerator } from "./template.generator.js";
@@ -45,6 +46,8 @@ export interface UsageTotals {
 export interface OpenAiRequestOptions {
   reasoningEffort?: "" | "none" | "low" | "medium" | "high" | "xhigh";
   maxCompletionTokens?: number;
+  fetcher?: typeof fetch;
+  onUsage?: (input: { promptTokens?: number; completionTokens?: number }) => void;
 }
 
 export const SYSTEM_PROMPT = `You write for the club media department of Fr3sh FC, an EA FC Pro Clubs team. Mix professional football announcements with football Twitter personality and self-deprecating humour.
@@ -125,7 +128,13 @@ export class AiGenerator {
       || event.type === "SESSION_RECAP" || event.type === "WEEKLY_RECAP") {
       return result(this.fallback.generateWithClaims(event), "template", 0, 0, 0);
     }
-    this.client ??= new OpenAI({ apiKey: this.apiKey }) as unknown as ChatClient;
+    this.client ??= new OpenAI({
+      apiKey: this.apiKey,
+      ...(this.requestOptions.fetcher
+        // OpenAI's Node shim declares a distinct RequestInfo type for the same fetch runtime contract.
+        ? { fetch: this.requestOptions.fetcher as unknown as OpenAiFetch }
+        : {})
+    }) as unknown as ChatClient;
 
     const payload = {
       facts: context.facts,
@@ -155,6 +164,10 @@ export class AiGenerator {
         completionTokens += response.usage?.completion_tokens ?? 0;
         this.usage.promptTokens += response.usage?.prompt_tokens ?? 0;
         this.usage.completionTokens += response.usage?.completion_tokens ?? 0;
+        if (response.usage) this.requestOptions.onUsage?.({
+          promptTokens: response.usage.prompt_tokens,
+          completionTokens: response.usage.completion_tokens
+        });
         const text = clean(response.choices[0]?.message.content ?? "");
         const reason = validateGeneratedTweet(text, event, context);
         if (!reason) return result(text, "ai", attempts, promptTokens, completionTokens);

@@ -33,6 +33,7 @@ export interface QueueWorkerOptions {
   /** When a graphic cannot be attached, publish the original text instead of holding the announcement. */
   graphicsFallbackToText?: boolean;
   logger?: GraphicLogger;
+  onOperationalEvent?: (event: "graphics_failure" | "graphics_success" | "publication_uncertain" | "x_auth_required", details?: string) => Promise<void> | void;
 }
 
 /** UTC instant of local midnight for `now` in the given IANA timezone. */
@@ -109,6 +110,14 @@ export class QueueWorker {
     this.workerId = options.workerId ?? `worker-${randomUUID()}`;
   }
 
+  private observe(event: "graphics_failure" | "graphics_success" | "publication_uncertain" | "x_auth_required", details?: string): void {
+    try {
+      void Promise.resolve(this.options.onOperationalEvent?.(event, details)).catch(() => undefined);
+    } catch {
+      // Incident reporting is best-effort and must not affect publication.
+    }
+  }
+
   async processOne(): Promise<QueueItem | null> {
     // Dry-run and disabled modes leave queued tweets untouched instead of consuming them.
     if (!this.publisher.canPublish) return null;
@@ -171,9 +180,11 @@ export class QueueWorker {
         prepared = { status: "failed", stage: "render", reason: "Graphic preparation failed unexpectedly.", permanent: false };
       }
       if (prepared.status === "ready") {
+        this.observe("graphics_success");
         mediaIds = [prepared.mediaId];
         decision = { outcome: "ready" };
       } else if (prepared.status === "failed") {
+        this.observe("graphics_failure", `${prepared.stage}:${prepared.kind ?? "unavailable"}`);
         if (this.options.graphicsFallbackToText ?? true) {
           decision = { outcome: "fallback", reason: `${prepared.stage}:${prepared.kind ?? "unavailable"}` };
           this.options.logger?.warn({ queueId: item.id, eventId: event.id, stage: prepared.stage, kind: prepared.kind, reason: decision.reason }, "Publishing text-only: graphic unavailable");
@@ -208,11 +219,15 @@ export class QueueWorker {
     const attempts = item.attempts + 1;
     const error = result.detail ?? `Publish failed${result.errorCode ? ` (HTTP ${result.errorCode})` : ""}`;
     if (result.permanent) {
+      if (result.errorCode === 401) {
+        this.observe("x_auth_required", "X rejected the access token after refresh. Reauthorize with `npm run bot:auth`.");
+      }
       await this.repository.failTweet(item.id, this.workerId, { status: "failed", attempts, error: `auth_required: ${error}` });
       this.pausedUntil = this.clock().getTime() + AUTH_PAUSE_MS;
       return { ...item, status: "failed", attempts, lastError: `auth_required: ${error}` };
     }
     if (result.ambiguous) {
+      this.observe("publication_uncertain", "The X API returned an ambiguous publish result. Verify the account timeline before retrying.");
       await this.repository.failTweet(item.id, this.workerId, { status: "requires_review", attempts, error });
       return { ...item, status: "requires_review", attempts, lastError: error };
     }

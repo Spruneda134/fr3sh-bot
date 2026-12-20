@@ -17,6 +17,8 @@ import { comparableClubDeltas, comparablePlayerDeltas, synchronizationHealth } f
 import { startOfDayInTimezone } from "../src/queue/queue.worker.js";
 import { normalizeDivision } from "../src/divisions/divisions.js";
 import { latestWeeklyReportWindow } from "../src/services/weekly-calendar.js";
+import { renderIncidentEmail } from "../src/observability/notifications.js";
+import type { OperationalIncident } from "../src/observability/types.js";
 
 const command = process.argv[2] ?? "once";
 
@@ -117,6 +119,117 @@ async function main() {
       },
       ...(seasons.length > 0 ? { seasons: seasons.map(season => calculateSeasonTotals(season, matches, { now, queryLimit: 1000, reconciled, gaps: state.gaps })) } : {})
     }, null, 2));
+    return;
+  }
+  if (command === "health") {
+    const repository = createProductionRepository(env);
+    const health = await repository.getWorkerHealth?.();
+    console.log(JSON.stringify({
+      observabilityEnabled: env.OBSERVABILITY_ENABLED,
+      healthchecksEnabled: env.HEALTHCHECKS_ENABLED,
+      intervalSeconds: env.HEALTHCHECKS_INTERVAL_SECONDS,
+      workers: health ?? []
+    }, null, 2));
+    return;
+  }
+  if (command === "incidents") {
+    const repository = createProductionRepository(env);
+    const incidents = await repository.getIncidents?.(true);
+    console.log(JSON.stringify({ incidents: incidents ?? [] }, null, 2));
+    return;
+  }
+  if (command === "metrics") {
+    const repository = createProductionRepository(env);
+    const now = new Date();
+    const start = new Date(now.getTime() - (process.argv.includes("--7d") ? 7 : 1) * 24 * 60 * 60_000).toISOString();
+    const metrics = await repository.getApiMetrics?.(start, now.toISOString());
+    console.log(JSON.stringify({ periodStartAt: start, periodEndAt: now.toISOString(), metrics: metrics ?? [] }, null, 2));
+    return;
+  }
+  if (command === "preview-notifications") {
+    const incident: OperationalIncident = {
+      id: "00000000-0000-4000-8000-000000000001",
+      clubId: "synthetic-club",
+      fingerprint: "synthetic-club:ea:ea-api-outage",
+      category: "ea_connectivity",
+      severity: "high",
+      status: "active",
+      title: "EA API outage detected",
+      description: "Three consecutive EA polling cycles failed. Check EA connectivity and restore the provider endpoint.",
+      service: "EA Clubs API",
+      firstOccurrenceAt: new Date().toISOString(),
+      latestOccurrenceAt: new Date().toISOString(),
+      occurrenceCount: 3,
+      notificationState: "pending"
+    };
+    const email = renderIncidentEmail(incident, env.TIMEZONE);
+    console.log(JSON.stringify({ previewOnly: true, subject: email.subject, html: email.html, text: email.text }, null, 2));
+    return;
+  }
+  if (command === "test-notification") {
+    if (!process.argv.includes("--confirm")) {
+      console.log("Preview-only: add --confirm to send a controlled test email. No email was sent.");
+      const incident: OperationalIncident = {
+        id: "00000000-0000-4000-8000-000000000002",
+        clubId: "synthetic-club",
+        fingerprint: "synthetic-club:test:controlled-test",
+        category: "notification_test",
+        severity: "warning",
+        status: "active",
+        title: "Controlled notification test",
+        description: "This is a controlled operational test notification.",
+        service: "Resend",
+        firstOccurrenceAt: new Date().toISOString(),
+        latestOccurrenceAt: new Date().toISOString(),
+        occurrenceCount: 1,
+        notificationState: "pending"
+      };
+      const email = renderIncidentEmail(incident, env.TIMEZONE);
+      console.log(JSON.stringify({ previewOnly: true, subject: email.subject, text: email.text }, null, 2));
+      return;
+    }
+    if (!env.NOTIFICATIONS_ENABLED) {
+      console.error("NOTIFICATIONS_ENABLED=false; live test notification was not sent.");
+      process.exitCode = 1;
+      return;
+    }
+    if (!env.RESEND_API_KEY || !env.NOTIFICATION_FROM_EMAIL || !env.NOTIFICATION_TO_EMAILS) {
+      console.error("Resend credentials are incomplete.");
+      process.exitCode = 1;
+      return;
+    }
+    const { Resend } = await import("resend");
+    const resend = new Resend(env.RESEND_API_KEY);
+    const incident: OperationalIncident = {
+      id: "00000000-0000-4000-8000-000000000002",
+      clubId: env.CLUB_ID || "unconfigured",
+      fingerprint: `${env.CLUB_ID}:notification_test:controlled-test`,
+      category: "notification_test",
+      severity: "warning",
+      status: "active",
+      title: "Controlled notification test",
+      description: "This is a controlled operational test notification.",
+      service: "Resend",
+      firstOccurrenceAt: new Date().toISOString(),
+      latestOccurrenceAt: new Date().toISOString(),
+      occurrenceCount: 1,
+      notificationState: "pending"
+    };
+    const email = renderIncidentEmail(incident, env.TIMEZONE);
+    const recipients = env.NOTIFICATION_TO_EMAILS.split(",").map(value => value.trim()).filter(Boolean);
+    const result = await resend.emails.send({
+      from: env.NOTIFICATION_FROM_EMAIL,
+      to: recipients,
+      subject: email.subject,
+      html: email.html,
+      text: email.text
+    }, { idempotencyKey: incident.fingerprint });
+    if (result.error) {
+      console.error(`Resend rejected the test notification: ${result.error.message}`);
+      process.exitCode = 1;
+    } else {
+      console.log("Test notification accepted by Resend. Inbox delivery is not confirmed.");
+    }
     return;
   }
   // Every remaining command runs on isolated in-memory storage and never touches Supabase.

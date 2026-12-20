@@ -64,7 +64,11 @@ export const requiredDatabaseTables = [
   "bot_runs",
   "player_career_stats",
   "worker_locks",
-  "x_oauth_tokens"
+  "x_oauth_tokens",
+  "worker_health",
+  "api_metric_buckets",
+  "operational_incidents",
+  "notification_outbox"
 ] as const;
 
 const skipped = (detail: string): IntegrationCheck => ({ status: "skipped", detail });

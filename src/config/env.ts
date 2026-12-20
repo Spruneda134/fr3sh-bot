@@ -112,7 +112,36 @@ const schema = z.object({
   BOT_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   DRY_RUN: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
-  NODE_ENV: z.enum(["development", "test", "production"]).default("development")
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  OBSERVABILITY_ENABLED: z.enum(["true", "false"]).default("true").transform(v => v === "true"),
+  NOTIFICATIONS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  NOTIFICATION_PROVIDER: z.enum(["resend"]).default("resend"),
+  RESEND_API_KEY: z.string().optional().default(""),
+  NOTIFICATION_FROM_EMAIL: z.string().optional().default(""),
+  NOTIFICATION_TO_EMAILS: z.string().optional().default(""),
+  NOTIFICATION_MIN_SEVERITY: z.enum(["informational", "warning", "high", "critical"]).default("warning"),
+  NOTIFICATION_COOLDOWN_MINUTES: z.coerce.number().int().nonnegative().default(60),
+  NOTIFICATION_MAX_EMAILS_PER_DAY: z.coerce.number().int().positive().default(20),
+  NOTIFICATION_RETRY_MAX_ATTEMPTS: z.coerce.number().int().nonnegative().default(5),
+  INCIDENT_EA_FAILURE_THRESHOLD: z.coerce.number().int().positive().default(3),
+  INCIDENT_GRAPHICS_FAILURE_THRESHOLD: z.coerce.number().int().positive().default(3),
+  INCIDENT_RATE_LIMIT_THRESHOLD: z.coerce.number().int().positive().default(3),
+  INCIDENT_QUEUE_BACKLOG_THRESHOLD: z.coerce.number().int().positive().default(20),
+  INCIDENT_QUEUE_BACKLOG_DURATION_MINUTES: z.coerce.number().int().positive().default(15),
+  INCIDENT_WEEKLY_REPORT_DELAY_MINUTES: z.coerce.number().int().positive().default(180),
+  HEALTHCHECKS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  HEALTHCHECKS_PING_URL: z.string().optional().default(""),
+  HEALTHCHECKS_INTERVAL_SECONDS: z.coerce.number().int().positive().default(60),
+  METRICS_RETENTION_DAYS: z.coerce.number().int().positive().default(30)
+}).superRefine((value, ctx) => {
+  if (value.NOTIFICATIONS_ENABLED) {
+    if (!value.RESEND_API_KEY) ctx.addIssue({ code: "custom", path: ["RESEND_API_KEY"], message: "RESEND_API_KEY is required when NOTIFICATIONS_ENABLED=true" });
+    if (!value.NOTIFICATION_FROM_EMAIL) ctx.addIssue({ code: "custom", path: ["NOTIFICATION_FROM_EMAIL"], message: "NOTIFICATION_FROM_EMAIL is required when NOTIFICATIONS_ENABLED=true" });
+    if (!value.NOTIFICATION_TO_EMAILS) ctx.addIssue({ code: "custom", path: ["NOTIFICATION_TO_EMAILS"], message: "NOTIFICATION_TO_EMAILS is required when NOTIFICATIONS_ENABLED=true" });
+  }
+  if (value.HEALTHCHECKS_ENABLED && !value.HEALTHCHECKS_PING_URL) {
+    ctx.addIssue({ code: "custom", path: ["HEALTHCHECKS_PING_URL"], message: "HEALTHCHECKS_PING_URL is required when HEALTHCHECKS_ENABLED=true" });
+  }
 });
 
 export type Env = z.infer<typeof schema>;

@@ -1,5 +1,7 @@
 import type { ClubSnapshot, DetectedEvent, EaMemberStats, GamingSession, Match } from "../types/index.js";
 import type { MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
+import type { ApiMetricBucket, NotificationOutboxItem, OperationalIncident, WorkerHealthRecord } from "../observability/types.js";
+import type { ApiMetricUpdate } from "../observability/metrics.js";
 
 export type PollMode = "INACTIVE" | "PEAK" | "ACTIVE";
 export type QueueStatus = "pending" | "processing" | "published" | "retrying" | "failed" | "skipped" | "requires_review" | "expired";
@@ -371,6 +373,19 @@ export interface BotRepository {
   getMatchesInInterval(startInclusive: string, endExclusive: string, offset: number, limit: number): Promise<{ matches: Match[]; hasMore: boolean }>;
   hasUnverifiedCompetitiveMatchesObservedSince(start: string, policy?: MatchTimestampPolicy): Promise<boolean>;
   getStatus(options?: { dayStart: string; maxPerDay: number; resultReserve: number; now: string; maxAgeMinutes: number; publishingEnabled?: boolean }): Promise<Record<string, unknown>>;
+  saveWorkerHealth?(health: WorkerHealthRecord): Promise<void>;
+  getWorkerHealth?(): Promise<WorkerHealthRecord[]>;
+  recordApiMetric?(metric: ApiMetricUpdate & { at?: string }): Promise<void>;
+  getApiMetrics?(startAt: string, endAt: string): Promise<ApiMetricBucket[]>;
+  purgeApiMetrics?(before: string): Promise<number>;
+  upsertIncident?(incident: Omit<OperationalIncident, "id" | "firstOccurrenceAt" | "latestOccurrenceAt" | "occurrenceCount"> & { at?: string }): Promise<OperationalIncident>;
+  resolveIncident?(fingerprint: string, at?: string): Promise<number>;
+  getIncidents?(includeResolved?: boolean): Promise<OperationalIncident[]>;
+  enqueueNotification?(notification: NotificationOutboxItem): Promise<boolean>;
+  claimNotification?(workerId: string, leaseSeconds: number, maxPerDay: number, cooldownMinutes: number): Promise<NotificationOutboxItem | null>;
+  completeNotification?(id: string, providerMessageId?: string): Promise<boolean>;
+  failNotification?(id: string, status: "retrying" | "failed" | "requires_review", nextAttemptAt: string | undefined, error: string): Promise<boolean>;
+  getNotifications?(startAt?: string): Promise<NotificationOutboxItem[]>;
 }
 
 export class RepositoryError extends Error {

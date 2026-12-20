@@ -1,6 +1,6 @@
 {
   "name": "fr3sh-fc-bot",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -29,10 +29,16 @@
     "bot:simulate": "tsx scripts/cli.ts simulate",
     "bot:auth": "tsx scripts/auth.ts",
     "bot:test-tweet": "tsx scripts/test-tweet.ts",
-    "bot:test-graphic": "tsx scripts/test-graphic.ts"
+    "bot:test-graphic": "tsx scripts/test-graphic.ts",
+    "bot:health": "tsx scripts/cli.ts health",
+    "bot:incidents": "tsx scripts/cli.ts incidents",
+    "bot:metrics": "tsx scripts/cli.ts metrics",
+    "bot:preview-notifications": "tsx scripts/cli.ts preview-notifications",
+    "bot:test-notification": "tsx scripts/cli.ts test-notification"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
+    "resend": "^6.6.0",
     "dotenv": "^18.0.10",
     "fontkit": "^3.1.1",
     "openai": "^4.77.0",

@@ -30,6 +30,8 @@ import { BaselineRequiredError } from "./repository.js";
 import { recordKey } from "../events/records.js";
 import { intersectsGap } from "../services/reconciliation.js";
 import { completionTimestampEvidence, type MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
+import type { ApiMetricBucket, NotificationOutboxItem, OperationalIncident, WorkerHealthRecord } from "../observability/types.js";
+import type { ApiMetricUpdate } from "../observability/metrics.js";
 
 export type { QueueItem } from "./repository.js";
 
@@ -54,6 +56,10 @@ export class MemoryRepository implements BotRepository {
   readonly graphicDecisions = new Map<string, GraphicDecision>();
   readonly records = new Map<string, { value: number; matchId?: string }>();
   readonly weeklyReports = new Map<string, WeeklyReportRun>();
+  readonly workerHealth = new Map<string, WorkerHealthRecord>();
+  readonly apiMetrics: ApiMetricBucket[] = [];
+  readonly incidents = new Map<string, OperationalIncident>();
+  readonly notifications = new Map<string, NotificationOutboxItem>();
   private eaPolls: Array<{ at: string; input: EaMemberPollInput }> = [];
   private eaIdentities: EaMemberState["identities"] = [];
   private syncState: SyncState = { revision: 0, consecutiveFailures: 0, discrepancies: [], gaps: [] };
@@ -367,6 +373,185 @@ export class MemoryRepository implements BotRepository {
 
   async recordRun(run: RunRecord) {
     this.botRuns.push({ ...run, recordedAt: this.now().toISOString() });
+  }
+
+  async saveWorkerHealth(health: WorkerHealthRecord) {
+    this.workerHealth.set(health.workerId, structuredClone(health));
+  }
+
+  async getWorkerHealth() {
+    return [...this.workerHealth.values()].map(value => structuredClone(value));
+  }
+
+  async recordApiMetric(metric: ApiMetricUpdate & { at?: string }) {
+    const at = metric.at ?? this.now().toISOString();
+    const bucketStart = new Date(at);
+    bucketStart.setUTCMinutes(0, 0, 0);
+    const bucketStartAt = bucketStart.toISOString();
+    const existing = this.apiMetrics.find(row => row.clubId === "memory" && row.bucketStartAt === bucketStartAt
+      && row.service === metric.service && row.operation === metric.operation);
+    if (!existing) {
+      this.apiMetrics.push({
+        clubId: "memory",
+        bucketStartAt,
+        service: metric.service,
+        operation: metric.operation,
+        requests: metric.usageOnly ? 0 : 1,
+        successful: metric.usageOnly ? 0 : metric.success ? 1 : 0,
+        failed: metric.usageOnly ? 0 : metric.success ? 0 : 1,
+        rateLimited: metric.usageOnly ? 0 : metric.rateLimited ? 1 : 0,
+        timeouts: metric.usageOnly ? 0 : metric.timeout ? 1 : 0,
+        latencyCount: metric.usageOnly ? 0 : 1,
+        latencyTotalMs: metric.usageOnly ? 0 : metric.latencyMs,
+        status2xx: !metric.usageOnly && metric.status !== undefined && metric.status >= 200 && metric.status < 300 ? 1 : 0,
+        status4xx: !metric.usageOnly && metric.status !== undefined && metric.status >= 400 && metric.status < 500 ? 1 : 0,
+        status5xx: !metric.usageOnly && metric.status !== undefined && metric.status >= 500 && metric.status < 600 ? 1 : 0,
+        lastSuccessAt: !metric.usageOnly && metric.success ? at : undefined,
+        lastFailureAt: !metric.usageOnly && !metric.success ? at : undefined,
+        promptTokens: metric.promptTokens,
+        completionTokens: metric.completionTokens,
+        mediaUploadCount: metric.mediaUploadCount,
+        mediaUploadSucceeded: metric.mediaUploadSucceeded,
+        mediaUploadFailed: metric.mediaUploadFailed
+      });
+    } else {
+      existing.requests += metric.usageOnly ? 0 : 1;
+      existing.successful += metric.usageOnly ? 0 : metric.success ? 1 : 0;
+      existing.failed += metric.usageOnly ? 0 : metric.success ? 0 : 1;
+      existing.rateLimited += metric.usageOnly ? 0 : metric.rateLimited ? 1 : 0;
+      existing.timeouts += metric.usageOnly ? 0 : metric.timeout ? 1 : 0;
+      existing.latencyCount += metric.usageOnly ? 0 : 1;
+      existing.latencyTotalMs += metric.usageOnly ? 0 : metric.latencyMs;
+      if (!metric.usageOnly && metric.status && metric.status >= 200 && metric.status < 300) existing.status2xx++;
+      if (!metric.usageOnly && metric.status && metric.status >= 400 && metric.status < 500) existing.status4xx++;
+      if (!metric.usageOnly && metric.status && metric.status >= 500 && metric.status < 600) existing.status5xx++;
+      if (!metric.usageOnly && metric.success) existing.lastSuccessAt = at;
+      else if (!metric.usageOnly) existing.lastFailureAt = at;
+      existing.promptTokens = (existing.promptTokens ?? 0) + (metric.promptTokens ?? 0);
+      existing.completionTokens = (existing.completionTokens ?? 0) + (metric.completionTokens ?? 0);
+    }
+  }
+
+  async getApiMetrics(startAt: string, endAt: string) {
+    const start = Date.parse(startAt);
+    const end = Date.parse(endAt);
+    return this.apiMetrics.filter(row => {
+      const at = Date.parse(row.bucketStartAt);
+      return at >= start && at <= end;
+    }).map(row => structuredClone(row));
+  }
+
+  async purgeApiMetrics(before: string) {
+    const cutoff = Date.parse(before);
+    const purged = this.apiMetrics.filter(row => Date.parse(row.bucketStartAt) < cutoff).length;
+    for (let i = this.apiMetrics.length - 1; i >= 0; i--) {
+      const row = this.apiMetrics[i];
+      if (row && Date.parse(row.bucketStartAt) < cutoff) this.apiMetrics.splice(i, 1);
+    }
+    return purged;
+  }
+
+  async upsertIncident(input: Omit<OperationalIncident, "id" | "firstOccurrenceAt" | "latestOccurrenceAt" | "occurrenceCount"> & { at?: string }) {
+    const existing = this.incidents.get(input.fingerprint);
+    const at = input.at ?? this.now().toISOString();
+    if (existing?.status === "active") {
+      const ranks = { informational: 0, warning: 1, high: 2, critical: 3 };
+      const severity = ranks[input.severity] > ranks[existing.severity] ? input.severity : existing.severity;
+      const updated = { ...structuredClone(existing), ...input, severity, latestOccurrenceAt: at, occurrenceCount: existing.occurrenceCount + 1, status: "active" as const, resolutionAt: undefined };
+      delete (updated as Partial<typeof updated>).at;
+      this.incidents.set(existing.fingerprint, updated);
+      return structuredClone(updated);
+    }
+    const incident: OperationalIncident = {
+      ...input,
+      id: randomUUID(),
+      firstOccurrenceAt: at,
+      latestOccurrenceAt: at,
+      occurrenceCount: 1,
+      status: "active"
+    };
+    delete (incident as Partial<typeof incident> & { at?: string }).at;
+    this.incidents.set(incident.fingerprint, incident);
+    return structuredClone(incident);
+  }
+
+  async resolveIncident(fingerprint: string, at = this.now().toISOString()) {
+    const incident = this.incidents.get(fingerprint);
+    if (!incident || incident.status === "resolved") return 0;
+    incident.status = "resolved";
+    incident.resolutionAt = at;
+    return 1;
+  }
+
+  async getIncidents(includeResolved = false) {
+    return [...this.incidents.values()].filter(incident => includeResolved || incident.status === "active").map(incident => structuredClone(incident));
+  }
+
+  async enqueueNotification(notification: NotificationOutboxItem) {
+    if (this.notifications.has(notification.idempotencyKey)) return false;
+    this.notifications.set(notification.idempotencyKey, structuredClone(notification));
+    return true;
+  }
+
+  async claimNotification(workerId: string, leaseSeconds: number, maxPerDay: number, cooldownMinutes: number) {
+    for (const item of this.notifications.values()) {
+      if (item.status === "processing" && item.leaseExpiresAt && Date.parse(item.leaseExpiresAt) < this.now().getTime()) {
+        item.status = "requires_review";
+        item.lastError = "processing lease expired before provider result";
+        item.leaseExpiresAt = undefined;
+        item.claimedBy = undefined;
+      }
+    }
+    const now = this.now().getTime();
+    const attemptedToday = [...this.notifications.values()].filter(candidate =>
+      (candidate.attemptCount > 0 || candidate.status === "processing")
+      && now - Date.parse(candidate.updatedAt) < 24 * 60 * 60_000).length;
+    if (attemptedToday >= maxPerDay) return null;
+    const item = [...this.notifications.values()].find(candidate =>
+      (candidate.status === "pending" || candidate.status === "retrying")
+      && Date.parse(candidate.nextAttemptAt) <= now
+      && ![...this.notifications.values()].some(previous => previous.cooldownKey === candidate.cooldownKey
+        && previous.status === "accepted" && previous.acceptedAt
+        && now - Date.parse(previous.acceptedAt) < cooldownMinutes * 60_000)
+      && (candidate.notificationType !== "recovery" || [...this.notifications.values()].some(previous =>
+        previous.incidentId === candidate.incidentId && previous.notificationType === "incident" && previous.status === "accepted")));
+    if (!item) return null;
+    item.status = "processing";
+    item.claimedBy = workerId;
+    item.leaseExpiresAt = new Date(this.now().getTime() + leaseSeconds * 1000).toISOString();
+    item.updatedAt = this.now().toISOString();
+    return structuredClone(item);
+  }
+
+  async completeNotification(id: string, providerMessageId?: string) {
+    const item = [...this.notifications.values()].find(candidate => candidate.id === id && candidate.status === "processing");
+    if (!item) return false;
+    item.status = "accepted";
+    item.acceptedAt = this.now().toISOString();
+    item.providerMessageId = providerMessageId;
+    item.attemptCount++;
+    item.leaseExpiresAt = undefined;
+    item.claimedBy = undefined;
+    item.updatedAt = this.now().toISOString();
+    return true;
+  }
+
+  async failNotification(id: string, status: "retrying" | "failed" | "requires_review", nextAttemptAt: string | undefined, error: string) {
+    const item = [...this.notifications.values()].find(candidate => candidate.id === id && candidate.status === "processing");
+    if (!item) return false;
+    item.status = status;
+    item.nextAttemptAt = nextAttemptAt ?? this.now().toISOString();
+    item.lastError = error.slice(0, 2000);
+    item.attemptCount++;
+    item.leaseExpiresAt = undefined;
+    item.claimedBy = undefined;
+    item.updatedAt = this.now().toISOString();
+    return true;
+  }
+
+  async getNotifications(startAt?: string) {
+    const cutoff = startAt ? Date.parse(startAt) : 0;
+    return [...this.notifications.values()].filter(item => Date.parse(item.createdAt) >= cutoff).map(item => structuredClone(item));
   }
 
   async saveSnapshot(snapshot: ClubSnapshot, at = this.now().toISOString()) {
