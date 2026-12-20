@@ -3,6 +3,7 @@ import type { OAuthTokenManager } from "./oauth.js";
 export interface PublishResult {
   ok: boolean;
   tweetId?: string;
+  paused?: boolean;
   errorCode?: number;
   ambiguous?: boolean;
   /** 401/403 that a retry cannot fix: needs corrective action (re-authorise, app permissions, billing). */
@@ -33,6 +34,11 @@ export class TwitterPublisher {
     return !this.config.dryRun && this.config.botEnabled;
   }
 
+  updateConfig(updates: Partial<{dryRun:boolean;botEnabled:boolean}>): void {
+    if (typeof updates.dryRun==="boolean") this.config.dryRun=updates.dryRun;
+    if (typeof updates.botEnabled==="boolean") this.config.botEnabled=updates.botEnabled;
+  }
+
   async check(): Promise<{ ok: boolean; detail: string }> {
     if (this.config.dryRun) return { ok: true, detail: "Dry-run mode: live X publishing is disabled." };
     if (!this.config.botEnabled) return { ok: true, detail: "BOT_ENABLED=false: live X publishing is disabled." };
@@ -48,7 +54,7 @@ export class TwitterPublisher {
   }
 
   async publish(text: string, options: PublishOptions = {}): Promise<PublishResult> {
-    if (this.config.dryRun || !this.config.botEnabled) return { ok: true, tweetId: "dry-run" };
+    if (!this.canPublish) return { ok: false, paused: true, detail: "Live publishing is paused." };
     if (!this.tokens) return { ok: false, errorCode: 401, detail: "X OAuth token storage is not configured." };
     let accessToken: string;
     try {
@@ -70,6 +76,7 @@ export class TwitterPublisher {
   }
 
   private async send(text: string, accessToken: string, mediaIds?: string[]): Promise<PublishResult> {
+    if (!this.canPublish) return { ok: false, paused: true, detail: "Live publishing is paused." };
     try {
       const response = await this.fetcher("https://api.x.com/2/tweets", {
         method: "POST",

@@ -206,6 +206,12 @@ export class QueueWorker {
     if (!(await this.repository.markPublishStarted(item.id, this.workerId))) return null;
 
     const result = await this.publisher.publish(item.text, mediaIds ? { mediaIds } : undefined);
+    if (result.paused) {
+      if (!(await this.repository.failTweet(item.id, this.workerId, {
+        status: "retrying", attempts: item.attempts, error: "Live publishing is paused."
+      }))) throw new Error("Could not release the paused queue item.");
+      return { ...item, status: "retrying", lastError: "Live publishing is paused." };
+    }
     if (result.ok && result.tweetId) {
       this.options.graphics?.release(item.id);
       await this.persistPublished(item.id, result.tweetId);

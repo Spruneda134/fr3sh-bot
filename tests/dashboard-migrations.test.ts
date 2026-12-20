@@ -1,0 +1,194 @@
+import { beforeAll,describe,expect,it } from "vitest";
+import { createTestDatabase } from "./helpers/pglite.js";
+import { SupabaseRepository } from "../src/database/supabase.repository.js";
+
+let db: Awaited<ReturnType<typeof createTestDatabase>>["db"];
+const club="common-gen5:55725";
+const other="common-gen5:999";
+const admin="11111111-1111-1111-1111-111111111111";
+const outsider="22222222-2222-2222-2222-222222222222";
+
+beforeAll(async()=>{
+  ({db}=await createTestDatabase());
+  await db.exec(`
+    insert into clubs(id,external_club_id,name,platform) values
+      ('${club}','55725','Fr3sh FC','common-gen5'),
+      ('${other}','999','Other FC','common-gen5');
+  `);
+});
+
+describe("dashboard live and runtime migrations",()=>{
+  it("rejects anonymous and unauthorized users",async()=>{
+    await db.exec("select set_config('request.jwt.claim.sub','',false)");
+    const result=await db.query<{r:unknown}>("select dashboard_get_overview($1) r",[club]);
+    expect(result.rows[0]?.r).toBeNull();
+  });
+
+  it("isolates clubs and exposes only authorized live data",async()=>{
+    await db.exec(`insert into dashboard_administrators(auth_user_id,club_id) values('${admin}','${club}')`);
+    await db.exec(`select set_config('request.jwt.claim.sub','${outsider}',false)`);
+    const outsiderResult=await db.query<{r:unknown}>("select dashboard_get_overview($1) r",[club]);
+    expect(outsiderResult.rows[0]?.r).toBeNull();
+
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    const authorized=await db.query<{r:unknown}>("select dashboard_get_overview($1) r",[club]);
+    expect(authorized.rows[0]?.r).toBeTruthy();
+  });
+
+  it("applies runtime updates atomically and records audit history",async()=>{
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    const update=await db.query<{r:unknown}>(
+      "select dashboard_update_runtime_config($1,$2,$3::jsonb) r",
+      [club,0,JSON.stringify({BOT_ENABLED:true,POST_SESSION_RECAPS:false})]
+    );
+    expect(update.rows[0]?.r).toBeTruthy();
+    const controls=await db.query<{r:{audit:Array<unknown>;overrides:Record<string,unknown>;revision:number}}>(
+      "select dashboard_get_controls($1) r",[club]
+    );
+    expect(controls.rows[0]?.r.revision).toBe(1);
+    expect(controls.rows[0]?.r.overrides.POST_SESSION_RECAPS).toBe(false);
+    expect(controls.rows[0]?.r.audit.length).toBeGreaterThan(0);
+  });
+
+  it("rejects unsupported settings and revision conflicts",async()=>{
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",[
+      club,1,JSON.stringify({SUPABASE_SECRET_KEY:"never-allow"})
+    ])).rejects.toThrow();
+    await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",[
+      club,0,JSON.stringify({DRY_RUN:false})
+    ])).rejects.toThrow();
+    await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",[
+      club,null,JSON.stringify({DRY_RUN:false})
+    ])).rejects.toThrow(/REVISION_CONFLICT/);
+    await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",[
+      club,1,JSON.stringify({BOT_ENABLED:"false"})
+    ])).rejects.toThrow(/INVALID_SETTING_VALUE/);
+    await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",[
+      club,1,JSON.stringify({QUEUE_CHECK_INTERVAL_SECONDS:0.1})
+    ])).rejects.toThrow(/INVALID_SETTING_VALUE/);
+    await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",[
+      club,1,JSON.stringify({MAX_TWEETS_PER_DAY:1.5})
+    ])).rejects.toThrow(/INVALID_SETTING_VALUE/);
+    await expect(db.query("select dashboard_reset_runtime_setting($1,$2,$3)",[
+      club,null,"BOT_ENABLED"
+    ])).rejects.toThrow(/REVISION_CONFLICT/);
+  });
+
+  it("persists worker acknowledgements with the worker identifier", async () => {
+    const ctx = await createTestDatabase();
+    const repo = new SupabaseRepository(ctx.client, { id:club, externalClubId:"55725", name:"Fr3sh FC", platform:"common-gen5" });
+    try {
+      await repo.ensureClub();
+      await repo.acknowledgeRuntimeConfiguration({ revision:2, workerId:"worker-test", status:"applied" });
+      const result = await ctx.db.query<{worker_id:string;revision:string;status:string}>(
+        "select worker_id,revision,status from runtime_configuration_applications where club_id=$1", [club]
+      );
+      expect(result.rows).toMatchObject([{worker_id:"worker-test",revision:2,status:"applied"}]);
+    } finally {
+      await ctx.db.close();
+    }
+  });
+
+  it("enforces database roles, club scope and administrator revocation", async () => {
+    await db.exec("set role anon");
+    try {
+      await expect(db.query("select dashboard_get_overview($1)",[club])).rejects.toThrow(/permission denied/i);
+      await expect(db.query("select bot_get_runtime_configuration($1::jsonb)",[JSON.stringify({club_id:club})]))
+        .rejects.toThrow(/permission denied/i);
+    } finally {
+      await db.exec("reset role");
+    }
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false); set role authenticated`);
+    try {
+      const result = await db.query<{r:unknown}>("select dashboard_get_overview($1) r",[other]);
+      expect(result.rows[0]?.r).toBeNull();
+      await expect(db.query("select dashboard_update_runtime_config($1,$2,$3::jsonb)",
+        [other,0,JSON.stringify({BOT_ENABLED:false})])).rejects.toThrow(/UNAUTHORIZED/);
+    } finally {
+      await db.exec("reset role");
+    }
+    await db.query("delete from dashboard_administrators where auth_user_id=$1 and club_id=$2",[admin,club]);
+    await db.exec("set role authenticated");
+    try {
+      const result = await db.query<{r:unknown}>("select dashboard_get_overview($1) r",[club]);
+      expect(result.rows[0]?.r).toBeNull();
+    } finally {
+      await db.exec("reset role");
+      await db.query("insert into dashboard_administrators(auth_user_id,club_id) values($1,$2)",[admin,club]);
+    }
+  });
+
+  it("does not report unsafe budget totals as evaluated", async () => {
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    await expect(db.query("select dashboard_evaluate_budget($1)",[club]))
+      .rejects.toThrow(/BUDGET_EVALUATION_UNAVAILABLE/);
+  });
+
+  it("validates and audits club-scoped manual expenses and budgets", async () => {
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false); set role authenticated`);
+    const expense={provider:"railway",amount:25,periodStart:"2026-12-01T00:00:00Z",periodEnd:"2027-01-01T00:00:00Z"};
+    try {
+      await expect(db.query("select dashboard_save_manual_expense($1,$2::jsonb)",[other,JSON.stringify(expense)])).rejects.toThrow(/UNAUTHORIZED/);
+      await expect(db.query("select dashboard_save_manual_expense($1,$2::jsonb)",[club,JSON.stringify({...expense,periodEnd:expense.periodStart})])).rejects.toThrow(/INVALID_EXPENSE/);
+      await expect(db.query("select dashboard_save_manual_expense($1,$2::jsonb)",[club,JSON.stringify({...expense,amount:-1})])).rejects.toThrow(/INVALID_EXPENSE/);
+      await expect(db.query("select dashboard_set_budget($1,$2::jsonb)",[club,JSON.stringify({monthlyBudget:null})])).rejects.toThrow();
+      const saved=await db.query<{r:{id:string}}>("select dashboard_save_manual_expense($1,$2::jsonb) r",[club,JSON.stringify(expense)]);
+      const id=saved.rows[0]!.r.id;
+      await expect(db.query("select dashboard_correct_manual_expense($1,$2,$3::jsonb)",[other,id,JSON.stringify(expense)])).rejects.toThrow(/UNAUTHORIZED/);
+      await db.query("select dashboard_correct_manual_expense($1,$2,$3::jsonb)",[club,id,JSON.stringify({...expense,amount:30})]);
+      await db.query("select dashboard_set_budget($1,$2::jsonb)",[club,JSON.stringify({monthlyBudget:100})]);
+      await expect(db.query("delete from infrastructure_billing_audit where club_id=$1",[club])).rejects.toThrow(/permission denied/i);
+      const billing=await db.query<{r:{entries:Array<{amount:number}>}}>("select dashboard_get_billing($1) r",[club]);
+      expect(billing.rows[0]?.r.entries[0]?.amount).toBe(30);
+    } finally { await db.exec("reset role"); }
+    const audit=await db.query<{action:string;previous_value:{amount:number}|null;new_value:{amount:number}}>(
+      "select action,previous_value,new_value from infrastructure_billing_audit where club_id=$1 order by id",[club]);
+    expect(audit.rows.map(row=>row.action)).toEqual(["create_manual_expense","correct_manual_expense","set_monthly_budget"]);
+    expect(audit.rows[1]?.previous_value?.amount).toBe(25);
+    expect(audit.rows[1]?.new_value.amount).toBe(30);
+  });
+
+  it("does not return notification recipient or body fields",async()=>{
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    await db.query(`insert into notification_outbox(
+      club_id,notification_type,status,subject,html_body,text_body,from_email,to_emails,cooldown_key,idempotency_key
+    ) values($1,'test','pending','safe subject','sensitive-html','sensitive-text','sensitive-from',
+      '["sensitive-recipient"]'::jsonb,'test-cooldown','test-idempotency')`,[club]);
+    const result=await db.query<{r:unknown}>("select dashboard_get_notifications($1,50,0) r",[club]);
+    const projection = JSON.stringify(result.rows[0]?.r);
+    expect(projection).toContain("safe subject");
+    expect(projection).not.toContain("sensitive-");
+    await db.exec(`select set_config('request.jwt.claim.sub','${outsider}',false); set role authenticated`);
+    try {
+      const unauthorized=await db.query<{r:unknown}>("select dashboard_get_notifications($1,50,0) r",[club]);
+      expect(unauthorized.rows[0]?.r).toBeNull();
+    } finally { await db.exec("reset role"); }
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    const invalid=await db.query<{r:unknown}>("select dashboard_get_notifications($1,101,0) r",[club]);
+    expect(invalid.rows[0]?.r).toBeNull();
+  });
+
+  it("does not expose arbitrary bot settings", async () => {
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    await db.query("insert into bot_settings(club_id,settings) values($1,$2::jsonb) on conflict(club_id) do update set settings=excluded.settings",
+      [club,JSON.stringify({secret:"sensitive-sentinel"})]);
+    const result = await db.query<{r:unknown}>("select dashboard_get_settings($1) r",[club]);
+    expect(JSON.stringify(result.rows[0]?.r)).not.toContain("sensitive-sentinel");
+  });
+
+  it("limits the historical anomaly filter to the affected club", async () => {
+    await db.query("insert into dashboard_administrators(auth_user_id,club_id) values($1,$2)",[outsider,other]);
+    await db.query(`insert into api_metric_buckets(club_id,bucket_start_at,service,operation,requests)
+      values($1,'2026-12-20T12:00:00Z','supabase','rpc.bot_get_incidents',1),
+            ($2,'2026-12-20T12:00:00Z','supabase','rpc.bot_get_incidents',1)`,[club,other]);
+    const metrics = async (target: string, include: boolean) => (await db.query<{r:unknown[]}>(
+      "select dashboard_get_metrics($1,'2026-12-20T00:00:00Z','2026-12-21T00:00:00Z',$2) r",[target,include]
+    )).rows[0]?.r;
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    expect(await metrics(club,false)).toHaveLength(0);
+    expect(await metrics(club,true)).toHaveLength(1);
+    await db.exec(`select set_config('request.jwt.claim.sub','${outsider}',false)`);
+    expect(await metrics(other,false)).toHaveLength(1);
+  });
+});

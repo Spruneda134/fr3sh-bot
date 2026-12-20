@@ -315,6 +315,8 @@ export interface WeeklyReportRun {
 
 export interface BotRepository {
   readonly kind: "memory" | "supabase";
+  getRuntimeConfiguration?(): Promise<{ revision:number; overrides:Record<string,unknown> }>;
+  acknowledgeRuntimeConfiguration?(input:{revision:number;workerId:string;status:"applied"|"rejected"|"restart_required"|"worker_unavailable";detail?:string}): Promise<void>;
   /** Throws if the backing store is unreachable. */
   ping(): Promise<void>;
   ensureClub(): Promise<void>;
@@ -380,7 +382,9 @@ export interface BotRepository {
   purgeApiMetrics?(before: string): Promise<number>;
   upsertIncident?(incident: Omit<OperationalIncident, "id" | "firstOccurrenceAt" | "latestOccurrenceAt" | "occurrenceCount"> & { at?: string }): Promise<OperationalIncident>;
   resolveIncident?(fingerprint: string, at?: string): Promise<number>;
+  resolveIncidentWithRecovery?(fingerprint: string, incidentId: string, at: string, notification?: NotificationOutboxItem): Promise<number>;
   getIncidents?(includeResolved?: boolean): Promise<OperationalIncident[]>;
+  getActiveIncident?(fingerprint: string): Promise<OperationalIncident | undefined>;
   enqueueNotification?(notification: NotificationOutboxItem): Promise<boolean>;
   claimNotification?(workerId: string, leaseSeconds: number, maxPerDay: number, cooldownMinutes: number): Promise<NotificationOutboxItem | null>;
   completeNotification?(id: string, providerMessageId?: string): Promise<boolean>;

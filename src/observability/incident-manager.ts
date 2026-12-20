@@ -23,6 +23,7 @@ export class IncidentManager {
   private readonly lastRecoveryCheckAt = new Map<string, number>();
   private readonly evaluations = new Map<string, Promise<void>>();
   private queueBacklogSince?: number;
+  private lastPrunedAt = 0;
 
   constructor(
     private readonly repository: BotRepository,
@@ -225,6 +226,7 @@ export class IncidentManager {
 
   private async report(signal: IncidentSignal & { diagnostics?: Record<string, unknown> }): Promise<void> {
     if (!this.repository.upsertIncident) return;
+    this.pruneTimestamps();
     const active = this.evaluations.get(signal.fingerprint);
     if (active) {
       await active;
@@ -259,8 +261,9 @@ export class IncidentManager {
         at
       });
       this.lastRecoveryCheckAt.delete(signal.fingerprint);
-      if (this.env.NOTIFICATIONS_ENABLED && severityRank(signal.severity) >= severityRank(this.env.NOTIFICATION_MIN_SEVERITY)) {
-        await this.enqueue(incident, "incident");
+      if (this.env.NOTIFICATIONS_ENABLED
+        && severityRank(signal.severity) >= severityRank(this.env.NOTIFICATION_MIN_SEVERITY)) {
+        await this.repository.enqueueNotification?.(this.notification(incident, "incident"));
       }
     } catch (error) {
       this.options.logger?.warn({ errorType: error instanceof Error ? error.name : "unknown" }, "Incident persistence failed");
@@ -269,7 +272,8 @@ export class IncidentManager {
 
   private async resolve(category: string, fingerprintSuffix: string, description: string): Promise<void> {
     const fingerprint = incidentFingerprint(this.env.CLUB_ID, category, fingerprintSuffix);
-    if (!this.repository.getIncidents || !this.repository.resolveIncident) return;
+    if (!this.repository.getActiveIncident || !this.repository.resolveIncidentWithRecovery) return;
+    this.pruneTimestamps();
     const active = this.evaluations.get(fingerprint);
     if (active) {
       await active;
@@ -289,28 +293,22 @@ export class IncidentManager {
 
   private async persistResolution(fingerprint: string, description: string): Promise<void> {
     try {
-      const existing = (await this.repository.getIncidents!(false)).find(item => item.fingerprint === fingerprint);
+      const existing = await this.repository.getActiveIncident!(fingerprint);
       if (!existing) return;
       const at = this.now().toISOString();
-      await this.repository.resolveIncident!(fingerprint, at);
+      const resolved: OperationalIncident = { ...existing, status: "resolved", resolutionAt: at,
+        latestOccurrenceAt: at, description, notificationState: "pending" };
+      await this.repository.resolveIncidentWithRecovery!(fingerprint, existing.id, at,
+        this.env.NOTIFICATIONS_ENABLED ? this.notification(resolved, "recovery") : undefined);
       this.lastReportedAt.delete(fingerprint);
-      if (this.env.NOTIFICATIONS_ENABLED) {
-        const history = await this.repository.getNotifications?.();
-        const prior = history?.find(item => item.incidentId === existing.id && item.notificationType === "incident");
-        if (!prior || ["failed", "requires_review"].includes(prior.status)) return;
-        const resolved: OperationalIncident = { ...existing, status: "resolved", resolutionAt: at,
-          latestOccurrenceAt: at, description, notificationState: "pending" };
-        await this.enqueue(resolved, "recovery");
-      }
     } catch (error) {
       this.options.logger?.warn({ errorType: error instanceof Error ? error.name : "unknown" }, "Incident recovery could not be persisted");
     }
   }
 
-  private async enqueue(incident: OperationalIncident, type: "incident" | "recovery"): Promise<void> {
-    if (!this.repository.enqueueNotification) return;
+  private notification(incident: OperationalIncident, type: "incident" | "recovery"): NotificationOutboxItem {
     const email = renderIncidentEmail(incident, this.env.TIMEZONE);
-    const item: NotificationOutboxItem = {
+    return {
       id: randomUUID(),
       clubId: this.env.CLUB_ID,
       incidentId: incident.id,
@@ -328,10 +326,18 @@ export class IncidentManager {
       fromEmail: this.env.NOTIFICATION_FROM_EMAIL,
       toEmails: this.env.NOTIFICATION_TO_EMAILS.split(",").map(value => value.trim()).filter(Boolean)
     };
-    await this.repository.enqueueNotification(item);
   }
 
   private now(): Date {
     return this.options.now?.() ?? new Date();
+  }
+
+  private pruneTimestamps(): void {
+    const now = this.now().getTime();
+    if (now - this.lastPrunedAt < WINDOW_MS) return;
+    this.lastPrunedAt = now;
+    for (const timestamps of [this.lastReportedAt, this.lastRecoveryCheckAt]) {
+      for (const [key, at] of timestamps) if (now - at >= WINDOW_MS) timestamps.delete(key);
+    }
   }
 }

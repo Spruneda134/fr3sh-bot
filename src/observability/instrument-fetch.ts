@@ -5,7 +5,7 @@ export type MetricSink = (metric: ApiMetricUpdate) => Promise<void> | void;
 const SUPABASE_TELEMETRY_RPCS = new Set([
   "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics",
   "bot_save_worker_health", "bot_get_worker_health",
-  "bot_upsert_incident", "bot_resolve_incident", "bot_get_incidents",
+  "bot_upsert_incident", "bot_resolve_incident", "bot_resolve_incident_with_recovery", "bot_get_incidents", "bot_get_incident",
   "bot_enqueue_notification", "bot_claim_notification", "bot_complete_notification",
   "bot_fail_notification", "bot_get_notifications"
 ]);

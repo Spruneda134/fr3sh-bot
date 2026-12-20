@@ -79,6 +79,8 @@ export class MemoryRepository implements BotRepository {
   private now() { return this.clock(); }
 
   async ping() {}
+  async getRuntimeConfiguration(){ return { revision:0, overrides:{} }; }
+  async acknowledgeRuntimeConfiguration(){ }
   async ensureClub() {}
 
   async getState() {
@@ -483,11 +485,29 @@ export class MemoryRepository implements BotRepository {
     return 1;
   }
 
+  async resolveIncidentWithRecovery(fingerprint: string, incidentId: string, at: string, notification?: NotificationOutboxItem) {
+    const incident = this.incidents.get(fingerprint);
+    if (!incident || incident.status !== "active" || incident.id !== incidentId) return 0;
+    if (notification && [...this.notifications.values()].some(item =>
+      item.incidentId === incidentId && item.notificationType === "incident"
+      && item.status !== "failed" && item.status !== "requires_review")) {
+      await this.enqueueNotification(notification);
+    }
+    return this.resolveIncident(fingerprint, at);
+  }
+
   async getIncidents(includeResolved = false) {
     return [...this.incidents.values()].filter(incident => includeResolved || incident.status === "active").map(incident => structuredClone(incident));
   }
 
+  async getActiveIncident(fingerprint: string) {
+    const incident = [...this.incidents.values()].find(item => item.status === "active" && item.fingerprint === fingerprint);
+    return incident ? structuredClone(incident) : undefined;
+  }
+
   async enqueueNotification(notification: NotificationOutboxItem) {
+    if (notification.incidentId && notification.notificationType !== "test" && [...this.notifications.values()].some(item =>
+      item.incidentId === notification.incidentId && item.notificationType === notification.notificationType)) return false;
     if (this.notifications.has(notification.idempotencyKey)) return false;
     this.notifications.set(notification.idempotencyKey, structuredClone(notification));
     return true;

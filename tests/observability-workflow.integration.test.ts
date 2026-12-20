@@ -51,6 +51,50 @@ describe("operational runtime workflow", () => {
     await ctx.reset();
   });
 
+  it("recovers a missed incident alert after restart and deduplicates notifications in PostgreSQL", async () => {
+    const repository = new SupabaseRepository(ctx.client, CLUB);
+    await repository.ensureClub();
+    const logger = { warn: vi.fn() };
+    const interrupted: SupabaseRepository = Object.create(repository, {
+      enqueueNotification: { value: async () => { throw new Error("simulated interruption"); } }
+    });
+    await new IncidentManager(interrupted, configuredEnv(), { logger }).signal("x_auth_required");
+    expect(logger.warn).toHaveBeenCalled();
+    expect(await repository.getIncidents()).toHaveLength(1);
+    expect(await repository.getNotifications()).toHaveLength(0);
+
+    await new IncidentManager(new SupabaseRepository(ctx.client, CLUB), configuredEnv()).signal("x_auth_required");
+    await new IncidentManager(new SupabaseRepository(ctx.client, CLUB), configuredEnv()).signal("x_auth_required");
+    expect(await repository.getIncidents()).toHaveLength(1);
+    expect((await repository.getNotifications()).filter(item => item.notificationType === "incident")).toHaveLength(1);
+
+    const sent: string[] = [];
+    const provider = { send: async (item: NotificationOutboxItem) => { sent.push(item.notificationType); return { accepted:true, messageId:"mock" }; } };
+    const processor = new NotificationProcessor(repository, { workerId:"worker-before-restart", maxAttempts:3, maxPerDay:20, cooldownMinutes:0, provider });
+    expect((await processor.processOne())?.status).toBe("accepted");
+    await new IncidentManager(new SupabaseRepository(ctx.client, CLUB), configuredEnv()).signal("x_recovered");
+    await new IncidentManager(new SupabaseRepository(ctx.client, CLUB), configuredEnv()).signal("x_recovered");
+    const restarted = new NotificationProcessor(new SupabaseRepository(ctx.client, CLUB), {
+      workerId:"worker-after-restart", maxAttempts:3, maxPerDay:20, cooldownMinutes:0, provider
+    });
+    expect((await restarted.processOne())?.status).toBe("accepted");
+    expect(await restarted.processOne()).toBeNull();
+    expect(sent).toEqual(["incident","recovery"]);
+    expect((await repository.getIncidents(true))[0]?.status).toBe("resolved");
+  });
+
+  it("rolls back incident recovery if the recovery notification cannot be persisted", async () => {
+    const repository = new SupabaseRepository(ctx.client, CLUB);
+    await repository.ensureClub();
+    await new IncidentManager(repository, configuredEnv()).signal("x_auth_required");
+    const incident=(await repository.getIncidents())[0]!;
+    const notification=(await repository.getNotifications())[0]!;
+    await expect(repository.resolveIncidentWithRecovery(incident.fingerprint,incident.id,new Date().toISOString(),
+      {...notification,id:"not-a-uuid",notificationType:"recovery"})).rejects.toThrow();
+    expect((await repository.getIncidents())[0]?.status).toBe("active");
+    expect((await repository.getNotifications()).filter(item=>item.notificationType==="recovery")).toHaveLength(0);
+  });
+
   it("detects repeated live EA failures, queues one alert, sends it, and queues recovery after verified polling recovery", async () => {
     let now = new Date("2026-12-20T12:00:00Z");
     const repository = new MemoryRepository(() => now);
@@ -198,14 +242,14 @@ describe("operational runtime workflow", () => {
     expect(send).toHaveBeenCalledTimes(2);
     expect(sentKeys).toEqual(["stable-key", "stable-key"]);
 
-    const expiring = { ...email, id: "notification-2", idempotencyKey: "lease-key" };
+    const expiring = { ...email, id: "notification-2", incidentId:"incident-2", idempotencyKey: "lease-key" };
     await repository.enqueueNotification?.(expiring);
     expect(await repository.claimNotification?.("worker-a", 1, 10, 0)).not.toBeNull();
     now = new Date(now.getTime() + 2_000);
     expect(await repository.claimNotification?.("worker-b", 1, 10, 0)).toBeNull();
     expect((await repository.getNotifications?.())?.find(item => item.id === "notification-2")?.status).toBe("requires_review");
 
-    const permanent = { ...email, id: "notification-permanent", idempotencyKey: "permanent-key" };
+    const permanent = { ...email, id: "notification-permanent", incidentId:"incident-3", idempotencyKey: "permanent-key" };
     await repository.enqueueNotification?.(permanent);
     const permanentProcessor = new NotificationProcessor(repository, {
       workerId: "worker-permanent", maxAttempts: 5, maxPerDay: 10, cooldownMinutes: 0,
@@ -214,7 +258,7 @@ describe("operational runtime workflow", () => {
     expect((await permanentProcessor.processOne())?.status).toBe("failed");
 
     const ambiguous = {
-      ...email, id: "notification-ambiguous", idempotencyKey: "ambiguous-key",
+      ...email, id: "notification-ambiguous", incidentId:"incident-4", idempotencyKey: "ambiguous-key",
       createdAt: new Date(now.getTime() - 25 * 60 * 60_000).toISOString()
     };
     await repository.enqueueNotification?.(ambiguous);

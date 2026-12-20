@@ -73,6 +73,10 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     }
   ) {}
 
+  updateConfig(updates: Partial<MatchGraphicAttachmentConfig>): void {
+    Object.assign(this.deps.config, updates);
+  }
+
   private get now(): number {
     return (this.deps.clock?.() ?? new Date()).getTime();
   }

@@ -142,6 +142,14 @@ npm test
 - [Operations runbook](docs/operations-runbook.md)
 - [Monitoring, incidents and notifications](docs/monitoring.md)
 
+## Operations dashboard
+
+The separate [Fr3sh FC Operations & Observability Dashboard](https://github.com/Spruneda134/fr3sh-admin) is intended for Vercel. It reads through dedicated dashboard RPCs and can request club-scoped runtime configuration and billing mutations; it must not receive the bot's service-role credentials.
+
+The V1.4 migrations have been exercised in PGlite, including a database-preserving worker restart and incident/recovery notification deduplication. A production-like isolated Supabase rehearsal with real grants, RLS, concurrency and representative existing data remains a **deployment gate**. Once the unapplied runtime migration is available, the worker reads club-scoped configuration at startup and approximately every 60 seconds. Publishing starts paused until the first successful read. Environment `BOT_ENABLED=false` and `DRY_RUN=true` constrain runtime overrides; changes cannot recall an X request already submitted. Refresh failures retain the previous snapshot, and rejected revisions retain the prior effective state. Constructor-bound dashboard overrides marked `restart_required` are not applied even after restart; configure those values in the worker environment instead.
+
+Automatic budget evaluation and notifications, reconciliation, forecasts and provider billing integrations are deferred to V1.5 and do not gate the frozen V1.4 core. Manual USD expense and budget records are optional; entries can overlap and provider coverage is incomplete, so no complete spending or remaining-budget total is presented. The provisional budget evaluation RPC fails explicitly. Do not apply the V1.4 migrations or deploy until the staging gate and approval are complete. The companion dashboard README contains the migration order, administrator provisioning and conditional coordinated deployment/rollback checklist.
+
 ## Known limitations
 
 - EA endpoints are community-documented and may change.

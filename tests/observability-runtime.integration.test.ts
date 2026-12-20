@@ -65,7 +65,7 @@ describe("production observability wiring", () => {
     await runtime.dispatcher?.flush();
     expect(calls.filter(name => name === "bot_ping")).toHaveLength(100);
     expect(calls.filter(name => name === "bot_record_api_metric")).toHaveLength(100);
-    expect(calls.filter(name => name === "bot_get_incidents")).toHaveLength(1);
+    expect(calls.filter(name => name === "bot_get_incident")).toHaveLength(1);
     expect(calls.length).toBeLessThanOrEqual(201);
 
     calls.length = 0;
@@ -84,7 +84,7 @@ describe("production observability wiring", () => {
     const internal = [
       "bot_record_api_metric", "bot_get_api_metrics", "bot_purge_api_metrics",
       "bot_save_worker_health", "bot_get_worker_health", "bot_upsert_incident", "bot_resolve_incident",
-      "bot_get_incidents", "bot_enqueue_notification", "bot_claim_notification",
+      "bot_get_incidents", "bot_get_incident", "bot_resolve_incident_with_recovery", "bot_enqueue_notification", "bot_claim_notification",
       "bot_complete_notification", "bot_fail_notification", "bot_get_notifications"
     ];
     for (const name of internal) await instrumented(`https://project.invalid/rest/v1/rpc/${name}`);
@@ -111,7 +111,7 @@ describe("production observability wiring", () => {
     expect(send).toHaveBeenCalledTimes(2);
     expect((await runtime.operationalRepository.getIncidents(true))[0]?.status).toBe("resolved");
     console.log("Incident and recovery workflow request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
-    expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(4);
+    expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident").length).toBeLessThanOrEqual(4);
     expect(calls.length).toBeLessThanOrEqual(20);
     await runtime.dispatcher?.stop();
   });
@@ -119,7 +119,7 @@ describe("production observability wiring", () => {
   it("coalesces concurrent recovery checks and caps pending metric work", async () => {
     const runtime = createObservabilityRuntime(config(), { fetcher, logger });
     await Promise.all(Array.from({ length: 100 }, () => runtime.incidentManager?.signal("database_recovered")));
-    expect(calls.filter(name => name === "bot_get_incidents")).toHaveLength(1);
+    expect(calls.filter(name => name === "bot_get_incident")).toHaveLength(1);
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
     const slow = { recordMetric: vi.fn(async () => { await blocked; }) };
@@ -156,7 +156,7 @@ describe("production observability wiring", () => {
     await runtime.dispatcher?.flush();
     expect(calls.filter(name => name === "bot_ping")).toHaveLength(10);
     expect(calls.filter(name => name === "bot_record_api_metric")).toHaveLength(10);
-    expect(calls.filter(name => name === "bot_get_incidents")).toHaveLength(1);
+    expect(calls.filter(name => name === "bot_get_incident")).toHaveLength(1);
     expect(calls.length).toBe(21);
     expect(logger.warn).toHaveBeenCalled();
     await runtime.dispatcher?.stop();
@@ -194,7 +194,7 @@ describe("production observability wiring", () => {
     calls.length = 0;
     try {
       await vi.advanceTimersByTimeAsync(10 * 60_000);
-      expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(25);
+      expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident").length).toBeLessThanOrEqual(25);
       expect(calls.filter(name => name === "bot_claim_notification").length).toBeLessThanOrEqual(21);
       expect(calls.filter(name => name === "heartbeat").length).toBeGreaterThan(0);
       console.log("10-minute idle worker request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
@@ -221,12 +221,50 @@ describe("production observability wiring", () => {
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       console.log("10-minute active worker request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
       expect(send).toHaveBeenCalledTimes(1);
-      expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(25);
+      expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident").length).toBeLessThanOrEqual(25);
       expect(calls.filter(name => name === "bot_claim_notification").length).toBeLessThanOrEqual(22);
       expect(calls.length).toBeLessThanOrEqual(450);
     } finally {
       vi.useRealTimers();
       await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("does not resend an incident after the worker restarts with the same database", async () => {
+    const operational = createObservabilityRuntime(config(), { fetcher, logger });
+    await operational.incidentManager?.signal("x_auth_required");
+    const sent: string[] = [];
+    const provider = { send: async (item: {notificationType:string}) => {
+      sent.push(item.notificationType);
+      return {accepted:true, messageId:"mock"};
+    } };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    let first: Awaited<ReturnType<typeof main>> = undefined;
+    let second: Awaited<ReturnType<typeof main>> = undefined;
+    try {
+      first = await main({env:config(), fetcher, notificationProvider:provider, installSignalHandlers:false});
+      expect(first).toBeDefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sent).toEqual(["incident"]);
+      await first?.shutdown("TEST_RESTART");
+      first = undefined;
+
+      const restartedRuntime = createObservabilityRuntime(config(), { fetcher, logger });
+      await restartedRuntime.incidentManager?.signal("x_auth_required");
+      second = await main({env:config(), fetcher, notificationProvider:provider, installSignalHandlers:false});
+      expect(second).toBeDefined();
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(sent).toEqual(["incident"]);
+      await restartedRuntime.incidentManager?.signal("x_recovered");
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(sent).toEqual(["incident","recovery"]);
+      expect((await restartedRuntime.operationalRepository.getNotifications()).filter(item => item.notificationType==="incident")).toHaveLength(1);
+      await restartedRuntime.dispatcher?.stop();
+    } finally {
+      vi.useRealTimers();
+      await first?.shutdown("TEST");
+      await second?.shutdown("TEST");
+      await operational.dispatcher?.stop();
     }
   }, 30_000);
 
@@ -263,7 +301,7 @@ describe("production observability wiring", () => {
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       console.log("14-minute EA outage/recovery request counts:", Object.fromEntries([...new Set(calls)].sort().map(name => [name, calls.filter(call => call === name).length])));
       expect(sent).toEqual(["incident", "recovery"]);
-      expect(calls.filter(name => name === "bot_get_incidents").length).toBeLessThanOrEqual(56);
+      expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident").length).toBeLessThanOrEqual(56);
       expect(calls.length).toBeLessThanOrEqual(1000);
     } finally {
       vi.useRealTimers();
@@ -281,9 +319,68 @@ describe("production observability wiring", () => {
     calls.length = 0;
     try {
       await vi.advanceTimersByTimeAsync(2 * 60_000);
-      expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_record_api_metric"
+      expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident" || name === "bot_record_api_metric"
         || name === "bot_save_worker_health" || name === "bot_claim_notification" || name === "bot_status")).toEqual([]);
       expect(calls.length).toBeLessThanOrEqual(14);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("loads a persisted pause, rejects an invalid revision without resuming, then resumes after correction", async () => {
+    await ctx.db.query("insert into runtime_configuration_revisions(club_id,revision) values($1,1)",[CLUB.id]);
+    await ctx.db.query("insert into runtime_configuration_overrides(club_id,setting_key,value,updated_revision) values($1,'BOT_ENABLED','false'::jsonb,1)",[CLUB.id]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({ env: config({BOT_ENABLED:"true"}), fetcher, notificationProvider: {send:async()=>({accepted:true})}, installSignalHandlers:false });
+    try {
+      expect(worker).toBeDefined();
+      expect((await ctx.db.query<{status:string}>("select status from runtime_configuration_applications where club_id=$1 and revision=1",[CLUB.id])).rows)
+        .toEqual([{status:"applied"}]);
+      calls.length=0;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(calls).not.toContain("bot_claim_tweet");
+      await ctx.db.query("update runtime_configuration_revisions set revision=2 where club_id=$1",[CLUB.id]);
+      await ctx.db.query("update runtime_configuration_overrides set value='true'::jsonb,updated_revision=2 where club_id=$1",[CLUB.id]);
+      await ctx.db.query("insert into runtime_configuration_overrides(club_id,setting_key,value,updated_revision) values($1,'POST_SESSION_RECAPS','\"invalid\"'::jsonb,2)",[CLUB.id]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await ctx.db.query<{status:string}>("select status from runtime_configuration_applications where club_id=$1 and revision=2",[CLUB.id])).rows)
+        .toEqual([{status:"rejected"}]);
+      expect(calls).not.toContain("bot_claim_tweet");
+      await ctx.db.query("update runtime_configuration_revisions set revision=3 where club_id=$1",[CLUB.id]);
+      await ctx.db.query("delete from runtime_configuration_overrides where club_id=$1 and setting_key='POST_SESSION_RECAPS'",[CLUB.id]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toContain("bot_claim_tweet");
+      expect((await ctx.db.query<{status:string}>("select status from runtime_configuration_applications where club_id=$1 and revision=3",[CLUB.id])).rows)
+        .toEqual([{status:"applied"}]);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("keeps publishing paused if startup configuration is unavailable and bounds refresh failures", async () => {
+    const isolatedFetch = fetcher;
+    const failingConfig: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_get_runtime_configuration")) {
+        calls.push("bot_get_runtime_configuration");
+        return new Response(JSON.stringify({message:"unavailable"}), {status:400,headers:{"content-type":"application/json"}});
+      }
+      return isolatedFetch(input, init);
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({ env: config({BOT_ENABLED:"true"}), fetcher:failingConfig, notificationProvider:{send:async()=>({accepted:true})}, installSignalHandlers:false });
+    try {
+      expect(worker).toBeDefined();
+      calls.length=0;
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      expect(calls.filter(name=>name==="bot_get_runtime_configuration")).toHaveLength(3);
+      expect(calls).not.toContain("bot_claim_tweet");
+      const health=await ctx.db.query<{publishing_enabled:boolean}>("select publishing_enabled from worker_health where club_id=$1",[CLUB.id]);
+      expect(health.rows[0]?.publishing_enabled).toBe(false);
+      const incident = await ctx.db.query<{count:number}>("select count(*)::int count from operational_incidents where category='database_connectivity'");
+      expect(incident.rows[0]?.count).toBe(0);
     } finally {
       vi.useRealTimers();
       await worker?.shutdown("TEST");

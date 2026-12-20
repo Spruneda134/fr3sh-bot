@@ -29,6 +29,7 @@ import {
   ExternalHeartbeatMonitor
 } from "./observability/index.js";
 import type { NotificationProvider } from "./observability/notification-processor.js";
+import { applyRuntimeOverrides } from "./config/runtime.js";
 
 export async function main(options: {
   env?: Env;
@@ -37,6 +38,7 @@ export async function main(options: {
   installSignalHandlers?: boolean;
 } = {}) {
   const env = options.env ?? loadEnv();
+  const startupEnv = { ...env };
   const fetcher = options.fetcher ?? fetch;
   const logger = pino({ level: env.LOG_LEVEL });
   const { repository, operationalRepository, operationalEnv, incidentManager, dispatcher, metricSink, supabaseFetcher } =
@@ -114,9 +116,9 @@ export async function main(options: {
     clientId: env.X_CLIENT_ID,
     clientSecret: env.X_CLIENT_SECRET,
     dryRun: env.DRY_RUN,
-    botEnabled: env.BOT_ENABLED
+    botEnabled: false
   }, xFetcher);
-  const queueWorker = new QueueWorker(repository, publisher, {
+  const queueOptions = {
     maxPerDay: env.MAX_TWEETS_PER_DAY,
     resultReserve: env.MATCH_RESULT_DAILY_RESERVE,
     minSeconds: env.MIN_SECONDS_BETWEEN_TWEETS,
@@ -128,7 +130,7 @@ export async function main(options: {
     characterNameOverrides: characterOverrides(env.CHARACTER_NAME_OVERRIDES),
     workerId,
     logger,
-    ...(incidentManager ? { onOperationalEvent: (event, details) => track(incidentManager.signal(event, details)) } : {}),
+    ...(incidentManager ? { onOperationalEvent: (event: "graphics_failure" | "graphics_success" | "publication_uncertain" | "x_auth_required", details?: string) => track(incidentManager.signal(event, details)) } : {}),
     graphicsFallbackToText: env.GRAPHICS_FALLBACK_TO_TEXT,
     ...(env.GRAPHICS_ENABLED ? {
       graphics: new MatchGraphicAttachmentService({
@@ -151,7 +153,8 @@ export async function main(options: {
         logger
       })
     } : {})
-  });
+  };
+  const queueWorker = new QueueWorker(repository,publisher,queueOptions);
   const notificationProcessor = incidentManager && operationalEnv.NOTIFICATIONS_ENABLED
     ? await (async () => {
       const provider = options.notificationProvider ?? await (async () => {
@@ -184,6 +187,7 @@ export async function main(options: {
   let queueTimer: NodeJS.Timeout | undefined;
   let weeklyTimer: NodeJS.Timeout | undefined;
   let notificationTimer: NodeJS.Timeout | undefined;
+  let runtimeTimer: NodeJS.Timeout | undefined;
   const heartbeat: { timer?: NodeJS.Timeout } = {};
   const healthchecksFetcher = instrumentFetch(fetcher, metricSink, "heartbeat", "healthchecks.ping", 10_000);
   const externalHeartbeat = new ExternalHeartbeatMonitor({
@@ -292,7 +296,7 @@ export async function main(options: {
           resultReserve: env.MATCH_RESULT_DAILY_RESERVE,
           now: now.toISOString(),
           maxAgeMinutes: env.MAX_TWEET_AGE_MINUTES,
-          publishingEnabled: env.BOT_ENABLED && !env.DRY_RUN
+          publishingEnabled: publisher.canPublish
         });
         const counts = status.queue && typeof status.queue === "object" ? status.queue as Record<string, unknown> : {};
         const backlog = Number(counts.pending ?? 0) + Number(counts.retrying ?? 0);
@@ -346,6 +350,91 @@ export async function main(options: {
     }, delayMs);
   };
 
+  let appliedRuntimeRevision = -1;
+  const refreshRuntimeConfig = async () => {
+      try {
+        const runtime = await operationalRepository.getRuntimeConfiguration?.();
+        if (runtime && runtime.revision !== appliedRuntimeRevision) {
+          const applied = applyRuntimeOverrides(startupEnv, runtime);
+          if (applied.rejected.length) {
+            await operationalRepository.acknowledgeRuntimeConfiguration?.({
+              revision: runtime.revision, workerId, status: "rejected",
+              detail: `Rejected: ${applied.rejected.join(", ")}`
+            });
+            appliedRuntimeRevision = runtime.revision;
+            logger.warn({ revision: runtime.revision, rejected: applied.rejected }, "Runtime configuration rejected; preserving the last snapshot");
+            return;
+          }
+          Object.assign(env, applied.env);
+          publisher.updateConfig({ dryRun: env.DRY_RUN, botEnabled: env.BOT_ENABLED });
+          queueOptions.maxPerDay = env.MAX_TWEETS_PER_DAY;
+          queueOptions.resultReserve = env.MATCH_RESULT_DAILY_RESERVE;
+          queueOptions.minSeconds = env.MIN_SECONDS_BETWEEN_TWEETS;
+          queueOptions.maxRetries = env.MAX_PUBLISH_RETRIES;
+          queueOptions.graphicsFallbackToText = env.GRAPHICS_FALLBACK_TO_TEXT;
+          queueOptions.timezone = env.TIMEZONE;
+          queueOptions.weeklyMinRatedAppearances = env.WEEKLY_MIN_RATED_APPEARANCES;
+          if (env.GRAPHICS_ENABLED) {
+            if (!queueOptions.graphics) {
+              queueOptions.graphics = new MatchGraphicAttachmentService({
+                repository,
+                graphics: new GraphicsService({ clubName: env.CLUB_NAME, postFriendlyMatches: env.POST_FRIENDLY_MATCHES, timezone: env.TIMEZONE }),
+                uploader: new XMediaUploader(mediaFetcher),
+                tokens: oauthTokens,
+                config: {
+                  enabled: env.GRAPHICS_ENABLED,
+                  matchResultEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
+                  promotionEnabled: env.PROMOTION_GRAPHICS_ENABLED,
+                  relegationEnabled: env.RELEGATION_GRAPHICS_ENABLED,
+                  sessionRecapEnabled: env.SESSION_RECAP_GRAPHICS_ENABLED,
+                  weeklyRecapEnabled: env.WEEKLY_RECAP_GRAPHICS_ENABLED,
+                  timezone: env.TIMEZONE,
+                  clubName: env.CLUB_NAME,
+                  postFriendlyMatches: env.POST_FRIENDLY_MATCHES,
+                  live: publisher.canPublish
+                },
+                logger
+              });
+            } else {
+              queueOptions.graphics.updateConfig({
+                enabled: env.GRAPHICS_ENABLED,
+                matchResultEnabled: env.MATCH_RESULT_GRAPHICS_ENABLED,
+                promotionEnabled: env.PROMOTION_GRAPHICS_ENABLED,
+                relegationEnabled: env.RELEGATION_GRAPHICS_ENABLED,
+                sessionRecapEnabled: env.SESSION_RECAP_GRAPHICS_ENABLED,
+                weeklyRecapEnabled: env.WEEKLY_RECAP_GRAPHICS_ENABLED,
+                postFriendlyMatches: env.POST_FRIENDLY_MATCHES,
+                live: publisher.canPublish
+              });
+            }
+          } else if (queueOptions.graphics) {
+            queueOptions.graphics.updateConfig({ enabled:false, live:false });
+          }
+          const status = applied.restartRequired.length ? "restart_required"
+            : "applied";
+          await operationalRepository.acknowledgeRuntimeConfiguration?.({
+            revision: runtime.revision,
+            workerId,
+            status,
+            detail: applied.restartRequired.length
+              ? `Not applied: ${applied.restartRequired.join(", ")}. Configure these in the worker environment; dashboard overrides are not applied after restart.`
+                : "Applied to the in-memory worker snapshot"
+          });
+          appliedRuntimeRevision = runtime.revision;
+          logger.info({ revision: runtime.revision, status, rejected: applied.rejected, restartRequired: applied.restartRequired }, "Runtime configuration refresh completed");
+        }
+      } catch (error) {
+        logger.warn({ err: error }, "Runtime configuration refresh failed; preserving the last validated snapshot");
+      }
+  };
+  const scheduleRuntimeConfig = () => {
+    if (stopping) return;
+    runtimeTimer = setTimeout(async () => {
+      await track(refreshRuntimeConfig());
+      scheduleRuntimeConfig();
+    }, 60_000);
+  };
+
   let shutdownTask: Promise<void> | undefined;
   const shutdown = (signal: string): Promise<void> => {
     if (shutdownTask) return shutdownTask;
@@ -354,6 +443,7 @@ export async function main(options: {
     if (queueTimer) clearTimeout(queueTimer);
     if (weeklyTimer) clearTimeout(weeklyTimer);
     if (notificationTimer) clearTimeout(notificationTimer);
+    if (runtimeTimer) clearTimeout(runtimeTimer);
     if (heartbeat.timer) clearInterval(heartbeat.timer);
     externalHeartbeat?.stop();
     shutdownTask = Promise.allSettled([...inFlight, ...(dispatcher ? [dispatcher.stop()] : [])])
@@ -415,7 +505,7 @@ export async function main(options: {
           heartbeatTtlMs: LOCK_TTL_SECONDS * 1000,
           pollingFailures: loopProgress.consecutivePollingFailures,
           pollingDegraded: loopProgress.consecutivePollingFailures > 0,
-          publishingEnabled: env.BOT_ENABLED && !env.DRY_RUN,
+          publishingEnabled: publisher.canPublish,
           publishingDegraded: false
         })
         : state;
@@ -436,7 +526,7 @@ export async function main(options: {
         pollingMode: pollJob.currentMode,
         consecutivePollingFailures: loopProgress.consecutivePollingFailures,
         backoffUntil: loopProgress.backoffUntil,
-        publishingEnabled: env.BOT_ENABLED && !env.DRY_RUN,
+        publishingEnabled: publisher.canPublish,
         dryRun: env.DRY_RUN,
         state: healthState,
         shutdownAt: shutdown?.at,
@@ -444,7 +534,7 @@ export async function main(options: {
         subsystemHealth: {
           ea: loopProgress.consecutivePollingFailures ? "degraded" : loopProgress.lastSuccessfulEaPollAt ? "healthy" : "unknown",
           database: loopProgress.lockOwned ? "healthy" : "stale",
-          publishing: env.BOT_ENABLED && !env.DRY_RUN ? "unknown" : "disabled",
+          publishing: publisher.canPublish ? "unknown" : "disabled",
           notifications: notificationProcessor ? "unknown" : "disabled"
         }
       });
@@ -492,7 +582,9 @@ export async function main(options: {
     stopping
   }));
 
-  logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: env.BOT_ENABLED }, "Fr3sh FC bot started");
+  await track(refreshRuntimeConfig());
+  if (stopping) return;
+  logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: publisher.canPublish }, "Fr3sh FC bot started");
   try {
     const providerCheck = await provider.check();
     logger.info({ ok: providerCheck.ok, detail: providerCheck.detail }, "Data provider check");
@@ -548,6 +640,7 @@ export async function main(options: {
   scheduleQueue();
   scheduleWeeklyRecap();
   scheduleNotifications();
+  scheduleRuntimeConfig();
   return { shutdown };
 }
 

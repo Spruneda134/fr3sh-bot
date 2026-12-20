@@ -100,17 +100,17 @@ describe("match ingestion and duplicate prevention", () => {
 
   it("pages a bounded half-open match interval and preserves completion-time evidence", async () => {
     await repo.ingestMatches([
-      match("at-start", "2026-12-20T06:00:00.000Z", { completedAtVerified: true }),
-      match("inside", "2026-12-23T06:00:00.000Z", { completedAtVerified: true }),
-      match("at-end", "2026-12-27T06:00:00.000Z", { completedAtVerified: true })
+      match("at-start", "2001-12-20T06:00:00.000Z", { completedAtVerified: true }),
+      match("inside", "2001-12-23T06:00:00.000Z", { completedAtVerified: true }),
+      match("at-end", "2001-12-27T06:00:00.000Z", { completedAtVerified: true })
     ]);
-    const first = await repo.getMatchesInInterval("2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", 0, 1);
-    const second = await repo.getMatchesInInterval("2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", 1, 1);
+    const first = await repo.getMatchesInInterval("2001-12-20T06:00:00Z", "2001-12-27T06:00:00Z", 0, 1);
+    const second = await repo.getMatchesInInterval("2001-12-20T06:00:00Z", "2001-12-27T06:00:00Z", 1, 1);
     expect(first).toMatchObject({ hasMore: true, matches: [{ id: "at-start", completedAtVerified: true }] });
     expect(second).toMatchObject({ hasMore: false, matches: [{ id: "inside", completedAtVerified: true }] });
     expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2000-01-01T00:00:00Z")).toBe(true);
     expect(await repo.hasUnverifiedCompetitiveMatchesObservedSince("2099-01-01T00:00:00Z")).toBe(false);
-    await expect(repo.getMatchesInInterval("2026-12-20T06:00:00Z", "2026-12-27T06:00:00Z", -1, 1))
+    await expect(repo.getMatchesInInterval("2001-12-20T06:00:00Z", "2001-12-27T06:00:00Z", -1, 1))
       .rejects.toBeInstanceOf(RepositoryError);
   });
 

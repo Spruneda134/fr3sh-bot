@@ -74,6 +74,20 @@ export class SupabaseRepository implements BotRepository {
     await this.call("bot_ping");
   }
 
+  async getRuntimeConfiguration() {
+    const data = await this.call<Json>("bot_get_runtime_configuration");
+    return {
+      revision:Number(data.revision ?? 0),
+      overrides:(data.overrides && typeof data.overrides==="object" ? data.overrides : {}) as Record<string,unknown>
+    };
+  }
+
+  async acknowledgeRuntimeConfiguration(input:{revision:number;workerId:string;status:"applied"|"rejected"|"restart_required"|"worker_unavailable";detail?:string}) {
+    await this.call("bot_ack_runtime_configuration", {
+      revision: input.revision, worker_id: input.workerId, status: input.status, detail: input.detail
+    });
+  }
+
   async saveWorkerHealth(health: WorkerHealthRecord) {
     await this.call("bot_save_worker_health", { health });
   }
@@ -99,14 +113,9 @@ export class SupabaseRepository implements BotRepository {
 
   async upsertIncident(input: Omit<OperationalIncident, "id" | "firstOccurrenceAt" | "latestOccurrenceAt" | "occurrenceCount"> & { at?: string }) {
     const data = await this.call<Json>("bot_upsert_incident", { incident: input });
-    const incidents = await this.getIncidents(true);
-    return incidents.find(item => item.id === String(data.id)) ?? {
-      ...input,
-      id: String(data.id),
-      firstOccurrenceAt: input.at ?? new Date().toISOString(),
-      latestOccurrenceAt: input.at ?? new Date().toISOString(),
-      occurrenceCount: 1
-    };
+    const incident = await this.call<OperationalIncident | null>("bot_get_incident", {id:data.id});
+    if (!incident) throw new RepositoryError("Upserted incident could not be read", "bot_get_incident");
+    return incident;
   }
 
   async resolveIncident(fingerprint: string, at?: string) {
@@ -114,9 +123,20 @@ export class SupabaseRepository implements BotRepository {
     return Number(data.resolved ?? 0);
   }
 
+  async resolveIncidentWithRecovery(fingerprint: string, incidentId: string, at: string, notification?: NotificationOutboxItem) {
+    const data = await this.call<Json>("bot_resolve_incident_with_recovery", {
+      fingerprint, incident_id: incidentId, at, notification: notification ?? null
+    });
+    return Number(data.resolved ?? 0);
+  }
+
   async getIncidents(includeResolved = false) {
     const data = await this.call<Json>("bot_get_incidents", { includeResolved });
     return data as unknown as OperationalIncident[];
+  }
+
+  async getActiveIncident(fingerprint: string) {
+    return (await this.call<OperationalIncident | null>("bot_get_incident", {fingerprint})) ?? undefined;
   }
 
   async enqueueNotification(notification: NotificationOutboxItem) {

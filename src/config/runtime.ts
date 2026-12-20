@@ -1,0 +1,91 @@
+import type { Env } from "./env.js";
+
+export type RuntimeConfiguration = { revision: number; overrides: Record<string, unknown> };
+
+export const BOOLEAN_RUNTIME_KEYS = new Set([
+  "BOT_ENABLED","DRY_RUN","AI_GENERATION_ENABLED","POST_FRIENDLY_MATCHES","POST_SESSION_RECAPS",
+  "POST_SESSION_STANDOUTS","POST_WEEKLY_RECAPS","POST_WEEKLY_STANDOUTS","PLAYER_DEBUT_ANNOUNCEMENTS_ENABLED",
+  "MILESTONE_WATCH_ENABLED","ACHIEVEMENTS_ENABLED","GRAPHICS_ENABLED","MATCH_RESULT_GRAPHICS_ENABLED",
+  "PROMOTION_GRAPHICS_ENABLED","RELEGATION_GRAPHICS_ENABLED","SESSION_RECAP_GRAPHICS_ENABLED",
+  "WEEKLY_RECAP_GRAPHICS_ENABLED","GRAPHICS_FALLBACK_TO_TEXT","NOTIFICATIONS_ENABLED","OBSERVABILITY_ENABLED",
+  "HEALTHCHECKS_ENABLED"
+]);
+
+const NUMERIC_RUNTIME_KEYS = new Set([
+  "MAX_TWEETS_PER_DAY","MATCH_RESULT_DAILY_RESERVE","MIN_SECONDS_BETWEEN_TWEETS","QUEUE_CHECK_INTERVAL_SECONDS",
+  "MAX_PUBLISH_RETRIES","MAX_TWEET_AGE_MINUTES","INACTIVE_POLL_INTERVAL_MINUTES","PEAK_POLL_INTERVAL_MINUTES",
+  "ACTIVE_POLL_INTERVAL_MINUTES","ACTIVE_SESSION_TIMEOUT_MINUTES","MIN_MATCHES_FOR_SESSION_RECAP",
+  "MIN_MATCHES_FOR_WEEKLY_RECAP","WEEKLY_MIN_RATED_APPEARANCES","NOTIFICATION_COOLDOWN_MINUTES",
+  "NOTIFICATION_MAX_EMAILS_PER_DAY","NOTIFICATION_RETRY_MAX_ATTEMPTS","HEALTHCHECKS_INTERVAL_SECONDS",
+  "INCIDENT_EA_FAILURE_THRESHOLD","INCIDENT_GRAPHICS_FAILURE_THRESHOLD","INCIDENT_RATE_LIMIT_THRESHOLD",
+  "INCIDENT_QUEUE_BACKLOG_THRESHOLD","INCIDENT_QUEUE_BACKLOG_DURATION_MINUTES","INCIDENT_WEEKLY_REPORT_DELAY_MINUTES"
+]);
+const ZERO_ALLOWED = new Set(["MATCH_RESULT_DAILY_RESERVE","MIN_SECONDS_BETWEEN_TWEETS","MAX_PUBLISH_RETRIES",
+  "NOTIFICATION_COOLDOWN_MINUTES","NOTIFICATION_RETRY_MAX_ATTEMPTS"]);
+const INTEGER_KEYS = new Set(["MAX_TWEETS_PER_DAY","MATCH_RESULT_DAILY_RESERVE","MAX_PUBLISH_RETRIES",
+  "MIN_MATCHES_FOR_SESSION_RECAP","MIN_MATCHES_FOR_WEEKLY_RECAP","WEEKLY_MIN_RATED_APPEARANCES",
+  "NOTIFICATION_COOLDOWN_MINUTES","NOTIFICATION_MAX_EMAILS_PER_DAY","NOTIFICATION_RETRY_MAX_ATTEMPTS",
+  "HEALTHCHECKS_INTERVAL_SECONDS","INCIDENT_EA_FAILURE_THRESHOLD","INCIDENT_GRAPHICS_FAILURE_THRESHOLD",
+  "INCIDENT_RATE_LIMIT_THRESHOLD","INCIDENT_QUEUE_BACKLOG_THRESHOLD","INCIDENT_QUEUE_BACKLOG_DURATION_MINUTES",
+  "INCIDENT_WEEKLY_REPORT_DELAY_MINUTES"]);
+const INTERVAL_KEYS = new Set(["INACTIVE_POLL_INTERVAL_MINUTES","PEAK_POLL_INTERVAL_MINUTES",
+  "ACTIVE_POLL_INTERVAL_MINUTES","QUEUE_CHECK_INTERVAL_SECONDS"]);
+const RESTART_KEYS = new Set([
+  "AI_GENERATION_ENABLED","WEEKLY_RECAP_POST_TIME","NOTIFICATIONS_ENABLED","NOTIFICATION_MIN_SEVERITY",
+  "NOTIFICATION_COOLDOWN_MINUTES","NOTIFICATION_MAX_EMAILS_PER_DAY","NOTIFICATION_RETRY_MAX_ATTEMPTS",
+  "OBSERVABILITY_ENABLED","HEALTHCHECKS_ENABLED","HEALTHCHECKS_INTERVAL_SECONDS",
+  "INCIDENT_EA_FAILURE_THRESHOLD","INCIDENT_GRAPHICS_FAILURE_THRESHOLD","INCIDENT_RATE_LIMIT_THRESHOLD",
+  "INCIDENT_QUEUE_BACKLOG_THRESHOLD","INCIDENT_QUEUE_BACKLOG_DURATION_MINUTES","INCIDENT_WEEKLY_REPORT_DELAY_MINUTES"
+]);
+
+export function applyRuntimeOverrides(startup: Env, runtime: RuntimeConfiguration): {
+  env: Env;
+  revision: number;
+  rejected: string[];
+  restartRequired: string[];
+} {
+  const env = { ...startup } as Env;
+  const rejected: string[] = [];
+  const restartRequired: string[] = [];
+
+  for (const [key, raw] of Object.entries(runtime.overrides)) {
+    if (!BOOLEAN_RUNTIME_KEYS.has(key) && !NUMERIC_RUNTIME_KEYS.has(key)
+      && key !== "WEEKLY_RECAP_POST_TIME" && key !== "NOTIFICATION_MIN_SEVERITY") {
+      rejected.push(key);
+      continue;
+    }
+    if (BOOLEAN_RUNTIME_KEYS.has(key) && typeof raw !== "boolean") {
+      rejected.push(key);
+      continue;
+    }
+    if (NUMERIC_RUNTIME_KEYS.has(key) && (typeof raw !== "number" || !Number.isFinite(raw)
+      || raw < 0 || raw > 1_000_000 || (!ZERO_ALLOWED.has(key) && raw === 0)
+      || (INTEGER_KEYS.has(key) && !Number.isInteger(raw)) || (INTERVAL_KEYS.has(key) && raw < 1))) {
+      rejected.push(key);
+      continue;
+    }
+    if (key === "WEEKLY_RECAP_POST_TIME" && (typeof raw !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(raw))
+      || key === "NOTIFICATION_MIN_SEVERITY" && (typeof raw !== "string" || !["informational","warning","high","critical"].includes(raw))) {
+      rejected.push(key);
+      continue;
+    }
+    if (key === "BOT_ENABLED" && startup.BOT_ENABLED === false && raw === true) {
+      rejected.push(key);
+      continue;
+    }
+    if (key === "DRY_RUN" && startup.DRY_RUN === true && raw === false) {
+      rejected.push(key);
+      continue;
+    }
+    if (RESTART_KEYS.has(key)) {
+      restartRequired.push(key);
+      continue;
+    }
+    (env as unknown as Record<string, unknown>)[key] = raw;
+  }
+  if (("MATCH_RESULT_DAILY_RESERVE" in runtime.overrides || "MAX_TWEETS_PER_DAY" in runtime.overrides)
+    && env.MATCH_RESULT_DAILY_RESERVE > env.MAX_TWEETS_PER_DAY && !rejected.includes("MATCH_RESULT_DAILY_RESERVE")) {
+    rejected.push("MATCH_RESULT_DAILY_RESERVE");
+  }
+  return { env, revision: runtime.revision, rejected, restartRequired };
+}

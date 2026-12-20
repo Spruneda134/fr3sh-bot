@@ -5,7 +5,7 @@ import { TemplateGenerator, validateTweet } from "../src/generation/template.gen
 describe("publishing safeguards", () => {
   it("does not publish in dry run mode", async () => {
     const publisher = new TwitterPublisher(null, { clientId: "", clientSecret: "", dryRun: true, botEnabled: false });
-    expect(await publisher.publish("Test tweet")).toEqual({ ok: true, tweetId: "dry-run" });
+    expect(await publisher.publish("Test tweet")).toMatchObject({ ok: false, paused: true });
   });
   it("rejects oversized tweets", () => {
     expect(validateTweet("a".repeat(281))).toBe(false);
