@@ -62,6 +62,8 @@ export interface PlayerMatchStats {
   playerId: string;
   username: string;
   position?: string;
+  /** Position observed for this specific match, not the player's latest profile position. */
+  matchPosition?: string;
   goals?: number;
   assists?: number;
   rating?: number;
@@ -115,6 +117,11 @@ export interface GamingSession {
   startAt: string;
   endAt?: string;
   active: boolean;
+  /** Persisted manual override. When true inactivity expiry is disabled. */
+  manualActive?: boolean;
+  manualStartedAt?: string;
+  manualStartedBy?: string;
+  sessionBoundaryAt?: string;
   matchIds: string[];
   wins: number;
   draws: number;

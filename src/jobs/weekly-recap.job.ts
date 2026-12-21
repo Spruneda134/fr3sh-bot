@@ -191,7 +191,8 @@ export class WeeklyRecapJob {
 
       const events: Array<{ event: EventWithText; text: string }> = [{ event, text }];
       if (this.env.POST_WEEKLY_STANDOUTS) {
-        const leaders = aggregatePlayerStandouts(eligible, names, this.env.WEEKLY_MIN_RATED_APPEARANCES);
+        const minimumPassAttempts = 50;
+        const leaders = aggregatePlayerStandouts(eligible, names, this.env.WEEKLY_MIN_RATED_APPEARANCES, { minimumPassAttempts });
         if (leaders.length > 0) {
           const standout: EventWithText = {
             id: `weekly-standouts:${window.weekKey}`,
@@ -204,6 +205,7 @@ export class WeeklyRecapJob {
               intervalStartAt: window.startAt,
               intervalEndAt: window.endAt,
               minimumRatedAppearances: this.env.WEEKLY_MIN_RATED_APPEARANCES,
+              minimumPassAttempts,
               leaders
             }
           };

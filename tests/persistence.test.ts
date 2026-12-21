@@ -153,6 +153,28 @@ describe("match ingestion and duplicate prevention", () => {
     expect(career?.goals).toBeUndefined();
   });
 
+  it("persists distinct match-level positions without inferring legacy or missing positions", async () => {
+    const first = mapPlayerStats({ p1: { playername: "Ace", pos: "forward" } });
+    const second = mapPlayerStats({ p1: { playername: "Ace", pos: "defender" } });
+    const unknown = mapPlayerStats({ p1: { playername: "Ace" } });
+    await repo.ingestMatches([
+      match("position-first", iso(-30), {}, first),
+      match("position-second", iso(-20), {}, second),
+      match("position-unknown", iso(-10), {}, unknown)
+    ]);
+    const reopened = new SupabaseRepository(ctx.client, CLUB);
+    const rows = await reopened.getMatches();
+    expect(rows.find(row => row.id === "position-first")?.playerStats[0]?.matchPosition).toBe("forward");
+    expect(rows.find(row => row.id === "position-second")?.playerStats[0]?.matchPosition).toBe("defender");
+    expect(rows.find(row => row.id === "position-unknown")?.playerStats[0]?.matchPosition).toBeUndefined();
+    const interval = await reopened.getMatchesInInterval(iso(-40), iso(0), 0, 100);
+    expect(interval.matches.find(row => row.id === "position-first")?.playerStats[0]?.matchPosition).toBe("forward");
+    const between = await reopened.getMatchesBetween(iso(-40), iso(0));
+    expect(between.find(row => row.id === "position-second")?.playerStats[0]?.matchPosition).toBe("defender");
+    await ctx.db.query("update matches set raw = raw - 'playerPositions' where id = $1", ["position-first"]);
+    expect((await reopened.getMatches()).find(row => row.id === "position-first")?.playerStats[0]?.matchPosition).toBeUndefined();
+  });
+
   it("round-trips EA assists for session and weekly aggregation, distinguishing zero from missing", async () => {
     const eaPlayers = (first: string | undefined, second: string) => mapPlayerStats({
       p1: { playername: "PrivateOne", assists: first },

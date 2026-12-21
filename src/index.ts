@@ -8,6 +8,7 @@ import { JsonProvider } from "./providers/json.provider.js";
 import { EaProvider } from "./providers/ea.provider.js";
 import { RepositoryError } from "./database/repository.js";
 import { PollMatchesJob } from "./jobs/poll-matches.job.js";
+import { SessionCommandsJob } from "./jobs/session-commands.job.js";
 import { WeeklyRecapJob } from "./jobs/weekly-recap.job.js";
 import { TwitterPublisher } from "./twitter/publisher.js";
 import { QueueWorker, startOfDayInTimezone } from "./queue/queue.worker.js";
@@ -97,6 +98,7 @@ export async function main(options: {
       });
     }
   });
+  const sessionCommands = new SessionCommandsJob(operationalRepository, pollJob, workerId, env, logger);
   const weeklyRecapJob = new WeeklyRecapJob(repository, env, new AiGenerator(
     env.OPENAI_API_KEY, env.OPENAI_MODEL, env.AI_GENERATION_ENABLED, undefined, 3,
     {
@@ -188,6 +190,9 @@ export async function main(options: {
   let weeklyTimer: NodeJS.Timeout | undefined;
   let notificationTimer: NodeJS.Timeout | undefined;
   let runtimeTimer: NodeJS.Timeout | undefined;
+  let sessionCommandBusy = false;
+  let pollScheduleGeneration = 0;
+  let pollSchedulerStarted = false;
   const heartbeat: { timer?: NodeJS.Timeout } = {};
   const healthchecksFetcher = instrumentFetch(fetcher, metricSink, "heartbeat", "healthchecks.ping", 10_000);
   const externalHeartbeat = new ExternalHeartbeatMonitor({
@@ -232,19 +237,24 @@ export async function main(options: {
   const schedulePoll = () => {
     if (stopping) return;
     const intervalMinutes = pollJob.getInterval();
+    const generation = pollScheduleGeneration;
     pollTimer = setTimeout(async () => {
+      if (sessionCommandBusy) {
+        if (generation === pollScheduleGeneration) schedulePoll();
+        return;
+      }
       loopProgress.pollStartedAt = Date.now();
       loopProgress.lastPollingAttemptAt = new Date().toISOString();
       try {
         const result = await track(pollJob.run());
-        if (!result.backoffUntil) {
+        if (!result.backoffUntil && !result.busy) {
           loopProgress.lastSuccessfulEaPollAt = new Date().toISOString();
           loopProgress.consecutivePollingFailures = 0;
         }
         loopProgress.backoffUntil = result.backoffUntil;
         loopProgress.pollStartedAt = undefined;
         if (result.newMatches > 0) loopProgress.lastSuccessfulMatchIngestionAt = new Date().toISOString();
-        if (env.FC_DATA_PROVIDER === "ea" && !result.backoffUntil) await incidentManager?.signal("ea_recovered");
+        if (env.FC_DATA_PROVIDER === "ea" && !result.backoffUntil && !result.busy) await incidentManager?.signal("ea_recovered");
         if (incidentManager) try {
           const sync = await repository.getSyncState();
           if (sync.lastFullAt) loopProgress.lastSuccessfulReconciliationAt = sync.lastFullAt;
@@ -261,7 +271,7 @@ export async function main(options: {
         logger.error({ err: error }, "Match polling failed");
       }
       await saveWorkerHealth("running");
-      schedulePoll();
+      if (generation === pollScheduleGeneration) schedulePoll();
     }, intervalMinutes * 60_000);
   };
 
@@ -431,8 +441,24 @@ export async function main(options: {
     if (stopping) return;
     runtimeTimer = setTimeout(async () => {
       await track(refreshRuntimeConfig());
+      await track(processSessionCommands());
       scheduleRuntimeConfig();
     }, 60_000);
+  };
+  const processSessionCommands = async () => {
+    if (stopping || sessionCommandBusy || !loopProgress.lockOwned) return;
+    sessionCommandBusy = true;
+    try {
+      if (await sessionCommands.run() && pollSchedulerStarted && !stopping) {
+        pollScheduleGeneration++;
+        if (pollTimer) clearTimeout(pollTimer);
+        schedulePoll();
+      }
+    } catch (error) {
+      logger.error({ err: error }, "Session command processing failed; unfinished commands will be retried");
+    } finally {
+      sessionCommandBusy = false;
+    }
   };
 
   let shutdownTask: Promise<void> | undefined;
@@ -583,6 +609,7 @@ export async function main(options: {
   }));
 
   await track(refreshRuntimeConfig());
+  await track(processSessionCommands());
   if (stopping) return;
   logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: publisher.canPublish }, "Fr3sh FC bot started");
   try {
@@ -636,6 +663,7 @@ export async function main(options: {
   } catch (error) {
     logger.error({ err: error }, "Initial weekly recap check failed");
   }
+  pollSchedulerStarted = true;
   schedulePoll();
   scheduleQueue();
   scheduleWeeklyRecap();

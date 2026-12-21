@@ -32,6 +32,7 @@ export interface PollOutcome {
   newMatches: number;
   events: number;
   queued: number;
+  busy?: boolean;
   backoffUntil?: string;
   /** Set when the club snapshot step failed; match processing is unaffected. */
   snapshotError?: string;
@@ -66,6 +67,8 @@ const EMPTY: PollOutcome = { retrieved: 0, newMatches: 0, events: 0, queued: 0 }
 
 export class PollMatchesJob {
   private running = false;
+  private readonly idleWaiters: Array<() => void> = [];
+  private manualPolling = false;
   private startupReconciliation = true;
   private lastDetectedMatchAt?: string;
   private mode: PersistedState["mode"] = "INACTIVE";
@@ -84,8 +87,24 @@ export class PollMatchesJob {
     return this.mode;
   }
 
+  async waitForIdle(): Promise<void> {
+    if (!this.running) return;
+    await new Promise<void>(resolve => this.idleWaiters.push(resolve));
+  }
+
+  setManualPolling(active: boolean, lastDetectedMatchAt?: string, now = new Date()): void {
+    this.manualPolling = active;
+    this.lastDetectedMatchAt = lastDetectedMatchAt;
+    this.mode = active ? "ACTIVE" : determineMode(now, this.pollingConfig(lastDetectedMatchAt));
+  }
+
+  private release(): void {
+    this.running = false;
+    for (const resolve of this.idleWaiters.splice(0)) resolve();
+  }
+
   async run(now = new Date()): Promise<PollOutcome> {
-    if (this.running) return { ...EMPTY };
+    if (this.running) return { ...EMPTY, busy: true };
     this.running = true;
     this.divisionAttempted = false;
     this.divisionValue = undefined;
@@ -105,7 +124,8 @@ export class PollMatchesJob {
       for (const transition of expiredTransitions) this.options.logger?.info({ ...transition },
         transition.state === "expired" ? "Division transition verification timed out" : "Division transition withheld");
       this.lastDetectedMatchAt = state.lastDetectedMatchAt;
-      this.mode = state.mode;
+      this.manualPolling = Boolean(state.session?.active && state.session.manualActive);
+      this.mode = this.manualPolling ? "ACTIVE" : state.mode;
       if (state.backoffUntil && new Date(state.backoffUntil).getTime() > now.getTime()) {
         return { ...EMPTY, backoffUntil: state.backoffUntil };
       }
@@ -194,7 +214,9 @@ export class PollMatchesJob {
 
       for (const match of pending) {
         const age = now.getTime() - new Date(match.completedAt).getTime();
-        if (age >= 0 && age <= this.env.ACTIVE_SESSION_TIMEOUT_MINUTES * 60_000) {
+        if (age >= 0 && (age <= this.env.ACTIVE_SESSION_TIMEOUT_MINUTES * 60_000
+          || Boolean(session?.active && session.manualActive && session.sessionBoundaryAt
+            && Date.parse(match.completedAt) >= Date.parse(session.sessionBoundaryAt)))) {
           // A session that already timed out (e.g. after an outage) is closed and recapped before a new one starts.
           const closed = sessions.expire(session, now);
           if (closed && closed !== session) {
@@ -348,9 +370,10 @@ export class PollMatchesJob {
       }
       queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division, memberState, names, publicWarnings, sync.gaps, now);
       if (session?.active) lastDetected ??= now.toISOString();
-      const mode = determineMode(now, this.pollingConfig(lastDetected));
+      const mode = session?.active && session.manualActive ? "ACTIVE" : determineMode(now, this.pollingConfig(lastDetected));
       await this.repository.saveState({ mode, lastDetectedMatchAt: lastDetected, backoffUntil: null, consecutiveFailures: 0 });
       this.mode = mode;
+      this.manualPolling = Boolean(session?.active && session.manualActive);
       this.lastDetectedMatchAt = lastDetected;
       await this.repository.recordRun({ outcome: "success", retrieved: retrieved.length, newMatches: inserted.length, events: eventCount, queued: queuedCount });
       return {
@@ -385,7 +408,32 @@ export class PollMatchesJob {
       }
       throw error;
     } finally {
-      this.running = false;
+      this.release();
+    }
+  }
+
+  async finalizeSession(sessionId: string, workerId: string, now = new Date()): Promise<number> {
+    if (this.running) throw new Error("Cannot finalize a session while polling is in progress.");
+    if (!this.repository.closeGamingSession) throw new Error("Session finalization is unavailable.");
+    this.running = true;
+    try {
+      const session = await this.repository.closeGamingSession(sessionId, workerId, now.toISOString());
+      const members = await this.repository.getEaMemberState();
+      const names = publicPlayerNames(members, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
+      const sync = await this.repository.getSyncState();
+      const generator = new AiGenerator(this.env.OPENAI_API_KEY, this.env.OPENAI_MODEL, this.env.AI_GENERATION_ENABLED, this.options.chatClient, 3, {
+        reasoningEffort: this.env.OPENAI_REASONING_EFFORT,
+        maxCompletionTokens: this.env.OPENAI_MAX_COMPLETION_TOKENS,
+        fetcher: this.options.aiFetcher,
+        onUsage: this.options.onAiUsage
+      });
+      const warnings: string[] = [];
+      const queued = await this.queueSessionRecap(session, performanceConfigFromEnv(this.env),
+        achievementConfigFromEnv(this.env), generator, undefined, members, names, warnings, sync.gaps, now);
+      for (const warning of warnings) this.options.logger?.warn({ warning, sessionId }, "Session recap withheld");
+      return queued;
+    } finally {
+      this.release();
     }
   }
 
@@ -827,6 +875,6 @@ export class PollMatchesJob {
   }
 
   getInterval(now = new Date()) {
-    return getPollingInterval(now, this.pollingConfig(this.lastDetectedMatchAt));
+    return this.manualPolling ? this.env.ACTIVE_POLL_INTERVAL_MINUTES : getPollingInterval(now, this.pollingConfig(this.lastDetectedMatchAt));
   }
 }

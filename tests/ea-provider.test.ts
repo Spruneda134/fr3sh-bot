@@ -141,7 +141,7 @@ describe("mapPlayerStats", () => {
       }
     });
     expect(player).toEqual({
-      playerId: "9001", username: "Player1", position: "midfielder", rating: 7.4, goals: 2, assists: 1, shots: 4,
+      playerId: "9001", username: "Player1", position: "midfielder", matchPosition: "midfielder", rating: 7.4, goals: 2, assists: 1, shots: 4,
       passAttempts: 20, passes: 15, passCompletionPercentage: 75, tackleAttempts: 5, tackles: 3, interceptions: 5,
       saves: 0, goalsConceded: 1, cleanSheet: false, playerOfTheMatch: true, redCards: 0, secondsPlayed: 5400
     });

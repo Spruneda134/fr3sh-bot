@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { weightedTweetLength } from "../src/generation/tweet-length.js";
 import {
   aggregatePlayerStandouts,
+  aggregateOverallPlayerPerformance,
   formatPlayerStandouts,
   type PlayerStandoutLeader
 } from "../src/services/player-standouts.js";
@@ -98,5 +99,51 @@ describe("player standout aggregation", () => {
     expect(text).toContain("⭐ Avg. rating: Ace (10.0)");
     expect(text).not.toContain("Tackles");
     expect(weightedTweetLength(text)).toBeLessThanOrEqual(280);
+  });
+
+  it("aggregates passing and interceptions without averaging match percentages", () => {
+    const passing = [
+      match("m1", [
+        player("p1", "PrivateTag", { passes: 80, passAttempts: 100, interceptions: 3, position: "midfielder" }),
+        player("p2", "AnotherTag", { passes: 45, passAttempts: 50, interceptions: 5, position: "defender" })
+      ]),
+      match("m2", [
+        player("p1", "PrivateTag", { passes: 20, passAttempts: 40, interceptions: 2, position: "midfielder" }),
+        player("p2", "AnotherTag", { passes: 55, passAttempts: 60, interceptions: 1, position: "defender" })
+      ])
+    ];
+    const leaders = aggregatePlayerStandouts(passing, names, 2, { minimumPassAttempts: 50 });
+    expect(leader(leaders, "passes")).toMatchObject({ names: ["Ace", "Bo"], value: 100 });
+    expect(leader(leaders, "passingAccuracy")).toMatchObject({ names: ["Bo"], value: 90.9 });
+    expect(leader(leaders, "interceptions")).toBeUndefined();
+
+    const ranking = aggregateOverallPlayerPerformance(passing, names, 2);
+    expect(ranking).toHaveLength(2);
+    expect(ranking[0]?.components.overall).toBeGreaterThan(0);
+    expect(ranking[0]?.modelVersion).toBe("fr3sh-player-v1");
+  });
+
+  it("withholds incomplete or inconsistent passing and interception categories", () => {
+    const invalid = aggregatePlayerStandouts([
+      match("a", [
+        player("p1", "PrivateTag", { passes: 9, passAttempts: 10, interceptions: 1 }),
+        player("p2", "AnotherTag", { passes: undefined, passAttempts: 20, interceptions: undefined })
+      ])
+    ], names, 1, { minimumPassAttempts: 1 });
+    expect(leader(invalid, "passes")).toBeUndefined();
+    expect(leader(invalid, "passingAccuracy")).toBeUndefined();
+    expect(leader(invalid, "interceptions")).toBeUndefined();
+
+    const impossible = aggregatePlayerStandouts([
+      match("b", [player("p1", "PrivateTag", { passes: 11, passAttempts: 10, interceptions: 0 })])
+    ], names, 1, { minimumPassAttempts: 1 });
+    expect(leader(impossible, "passingAccuracy")).toBeUndefined();
+  });
+
+  it("formats aggregated pass accuracy as a percentage", () => {
+    const text = formatPlayerStandouts([
+      { category: "passingAccuracy", playerIds: ["p1"], names: ["Ace"], value: 82.5 }
+    ], "SESSION", "December 20, 2026");
+    expect(text).toContain("Ace (82.5%)");
   });
 });

@@ -123,6 +123,7 @@ export function mapPlayerStats(players: unknown): PlayerMatchStats[] {
       playerId,
       username: str(p.playername) ?? "(unknown)",
       position: str(p.pos),
+      matchPosition: str(p.pos),
       goals: num(p.goals),
       assists: num(p.assists),
       rating: num(p.rating),

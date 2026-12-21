@@ -19,6 +19,14 @@ The design emphasizes safe retries, persistent state, evidence-aware reporting, 
 - Optional Resend operational email notifications
 - Optional Healthchecks.io independent worker availability monitoring
 
+## V1.5 manual sessions and expanded analytics
+
+- Manual session command integration is incomplete and disabled; do not deploy this V1.5 work.
+- Player standouts add successful passes and aggregate pass accuracy when the archive proves the fields are complete. Interceptions remain withheld because their event-ID meaning is unverified.
+- The experimental overall performance award is not production-ready: match-level roles and missing-stat handling require further work and fairness validation.
+- New EA ingestions retain each player's position for that match in sanitized match metadata. Earlier archived matches lack this evidence; the player's latest profile position must not be used as a historical substitute. The V1.5 migration exposes the new `matchPosition` field to archive readers.
+- The additive migration is `supabase/migrations/20261225000000_v150_manual_sessions_player_analytics.sql`. It is not applied by this repository automatically.
+
 ## Generated graphic examples
 
 These are real outputs from the local fixture preview commands; they use synthetic fixture data, not live club results.

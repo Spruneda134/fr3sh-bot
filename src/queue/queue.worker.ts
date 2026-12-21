@@ -60,7 +60,7 @@ export function startOfDayInTimezone(now: Date, timezone: string): Date {
 
 const AUTH_PAUSE_MS = 30 * 60_000;
 const STANDOUT_CATEGORIES = new Set<StandoutCategory>([
-  "goals", "assists", "rating", "saves", "tackles", "cleanSheets", "playerOfTheMatch"
+  "goals", "assists", "rating", "passes", "passingAccuracy", "interceptions", "saves", "tackles", "cleanSheets", "playerOfTheMatch"
 ]);
 
 function parseStandoutLeaders(value: unknown): PlayerStandoutLeader[] | undefined {
@@ -304,7 +304,11 @@ export class QueueWorker {
     if (weekly && eligible.some(match => completionTimestampEvidence(match, policy) === "unverified")) {
       return "weekly standout completion timestamps are not verified";
     }
-    const computed = aggregatePlayerStandouts(eligible, names, minimum);
+    const minimumPassAttempts = event.data.minimumPassAttempts ?? 20;
+    if (typeof minimumPassAttempts !== "number" || !Number.isSafeInteger(minimumPassAttempts) || minimumPassAttempts < 0) {
+      return "standout passing threshold is invalid";
+    }
+    const computed = aggregatePlayerStandouts(eligible, names, minimum, { minimumPassAttempts });
     const dateLabel = formatRecapDateRange(startAt, new Date(weekly ? end - 1 : end).toISOString(),
       this.options.timezone ?? "America/Chicago");
     if (!sameStandoutLeaders(leaders, computed)

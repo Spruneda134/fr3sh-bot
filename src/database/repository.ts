@@ -47,6 +47,18 @@ export interface PersistedState {
   session?: GamingSession;
 }
 
+export interface GamingSessionCommand {
+  id: string;
+  commandType: "start_session" | "end_session_recap" | "return_to_automatic";
+  idempotencyKey: string;
+  status: string;
+  sessionId?: string;
+  wasManual?: boolean;
+  sessionBoundaryAt?: string;
+  requestedAt: string;
+  detail?: string;
+}
+
 export interface StatePatch {
   mode?: PollMode;
   lastDetectedMatchAt?: string;
@@ -317,6 +329,15 @@ export interface BotRepository {
   readonly kind: "memory" | "supabase";
   getRuntimeConfiguration?(): Promise<{ revision:number; overrides:Record<string,unknown> }>;
   acknowledgeRuntimeConfiguration?(input:{revision:number;workerId:string;status:"applied"|"rejected"|"restart_required"|"worker_unavailable";detail?:string}): Promise<void>;
+  getGamingSessionCommands?(): Promise<GamingSessionCommand[]>;
+  acknowledgeGamingSessionCommand?(input:{
+    commandId:string;workerId:string;status:"processing"|"applied"|"failed"|"rejected";
+    commandType:"start_session"|"end_session_recap"|"return_to_automatic";
+    sessionId?:string;wasManual?:boolean;sessionBoundaryAt?:string;manualStartedAt?:string;detail?:string
+  }): Promise<boolean>;
+  getGamingSession?(sessionId: string): Promise<GamingSession | undefined>;
+  saveManualSession?(session: GamingSession, workerId: string): Promise<void>;
+  closeGamingSession?(sessionId: string, workerId: string, endedAt: string): Promise<GamingSession>;
   /** Throws if the backing store is unreachable. */
   ping(): Promise<void>;
   ensureClub(): Promise<void>;

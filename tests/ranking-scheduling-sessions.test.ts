@@ -309,7 +309,7 @@ describe("polling lifecycle with a fake clock", () => {
     provider.gate = new Promise<void>(resolve => { release = resolve; });
     const first = job.run(clock);
     const second = await job.run(clock);
-    expect(second).toEqual({ retrieved: 0, newMatches: 0, events: 0, queued: 0 });
+    expect(second).toEqual({ retrieved: 0, newMatches: 0, events: 0, queued: 0, busy: true });
     release();
     await first;
     expect(provider.calls).toBe(1);

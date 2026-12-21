@@ -321,7 +321,33 @@ describe("production observability wiring", () => {
       await vi.advanceTimersByTimeAsync(2 * 60_000);
       expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident" || name === "bot_record_api_metric"
         || name === "bot_save_worker_health" || name === "bot_claim_notification" || name === "bot_status")).toEqual([]);
-      expect(calls.length).toBeLessThanOrEqual(14);
+      expect(calls.filter(name => name === "bot_get_gaming_session_commands")).toHaveLength(2);
+      expect(calls.length).toBeLessThanOrEqual(16);
+    } finally {
+      vi.useRealTimers();
+      await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("detects and applies a dashboard session command on the next runtime refresh", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const worker = await main({
+      env: config({ OBSERVABILITY_ENABLED: "false", HEALTHCHECKS_ENABLED: "false" }),
+      fetcher, installSignalHandlers: false
+    });
+    expect(worker).toBeDefined();
+    try {
+      const admin = "11111111-1111-1111-1111-111111111111";
+      await ctx.db.query("insert into dashboard_administrators(auth_user_id,club_id) values($1,$2)", [admin, CLUB.id]);
+      await ctx.db.query("select set_config('request.jwt.claim.sub',$1,false)", [admin]);
+      await ctx.db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+        [CLUB.id, "start_session", "scheduler-start-key"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const command = await ctx.db.query<{status:string}>("select status from gaming_session_commands where club_id=$1", [CLUB.id]);
+      const state = await new SupabaseRepository(ctx.client, CLUB).getState();
+      expect(command.rows[0]?.status).toBe("applied");
+      expect(state?.session).toMatchObject({ active: true, manualActive: true });
+      expect(state?.mode).toBe("ACTIVE");
     } finally {
       vi.useRealTimers();
       await worker?.shutdown("TEST");

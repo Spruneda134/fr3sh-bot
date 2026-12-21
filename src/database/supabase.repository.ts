@@ -88,6 +88,47 @@ export class SupabaseRepository implements BotRepository {
     });
   }
 
+  async getGamingSessionCommands() {
+    const data = await this.call<Json[]>("bot_get_gaming_session_commands");
+    return data.map(command => ({
+      id:String(command.id),
+      commandType:command.commandType as "start_session"|"end_session_recap"|"return_to_automatic",
+      idempotencyKey:String(command.idempotencyKey ?? ""),
+      status:String(command.status),
+      sessionId:typeof command.sessionId==="string"?command.sessionId:undefined,
+      wasManual:typeof command.wasManual==="boolean"?command.wasManual:undefined,
+      sessionBoundaryAt:typeof command.sessionBoundaryAt==="string"?command.sessionBoundaryAt:undefined,
+      requestedAt:String(command.requestedAt),
+      detail:typeof command.detail==="string"?command.detail:undefined
+    }));
+  }
+
+  async acknowledgeGamingSessionCommand(input:{
+    commandId:string;workerId:string;status:"processing"|"applied"|"failed"|"rejected";
+    commandType:"start_session"|"end_session_recap"|"return_to_automatic";
+    sessionId?:string;wasManual?:boolean;sessionBoundaryAt?:string;manualStartedAt?:string;detail?:string
+  }) {
+    const data = await this.call<Json>("bot_ack_gaming_session_command", {
+      command_id:input.commandId,worker_id:input.workerId,status:input.status,
+      command_type:input.commandType,session_id:input.sessionId,was_manual:input.wasManual,
+      session_boundary_at:input.sessionBoundaryAt,manual_started_at:input.manualStartedAt,
+      detail:input.detail
+    });
+    return Boolean(data.acknowledged);
+  }
+
+  async getGamingSession(sessionId: string): Promise<GamingSession | undefined> {
+    return (await this.call<GamingSession | null>("bot_get_gaming_session", { session_id: sessionId })) ?? undefined;
+  }
+
+  async closeGamingSession(sessionId: string, workerId: string, endedAt: string): Promise<GamingSession> {
+    return this.call<GamingSession>("bot_close_gaming_session", { session_id: sessionId, worker_id: workerId, ended_at: endedAt });
+  }
+
+  async saveManualSession(session: GamingSession, workerId: string): Promise<void> {
+    await this.call("bot_save_manual_session", { session, worker_id: workerId });
+  }
+
   async saveWorkerHealth(health: WorkerHealthRecord) {
     await this.call("bot_save_worker_health", { health });
   }
@@ -474,10 +515,15 @@ function serializeMatch(match: Match): Json {
     ? Object.fromEntries(Object.entries(match.raw)) : {};
   const timestamp = match.matchSource === "ea" && (typeof raw.timestamp === "string" || typeof raw.timestamp === "number")
     ? raw.timestamp : undefined;
+  const playerPositions = Object.fromEntries(match.playerStats
+    .filter(player => typeof player.matchPosition === "string" && player.matchPosition.trim().length > 0
+      && player.matchPosition.length <= 64)
+    .map(player => [player.playerId, player.matchPosition!.trim()]));
   return { ...match, raw: {
     completedAtVerified: match.completedAtVerified === true,
     ...(match.matchSource ? { matchSource: match.matchSource } : {}),
-    ...(timestamp !== undefined ? { eaTimestamp: timestamp } : {})
+    ...(timestamp !== undefined ? { eaTimestamp: timestamp } : {}),
+    ...(Object.keys(playerPositions).length ? { playerPositions } : {})
   } };
 }
 

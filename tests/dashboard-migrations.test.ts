@@ -35,6 +35,62 @@ describe("dashboard live and runtime migrations",()=>{
     expect(authorized.rows[0]?.r).toBeTruthy();
   });
 
+  it("authorizes and deduplicates session commands by club",async()=>{
+    await db.query("insert into dashboard_administrators(auth_user_id,club_id) values($1,$2) on conflict do nothing",[admin,club]);
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    const first = await db.query<{r:{id:string;duplicate:boolean}}>("select dashboard_request_gaming_session_command($1,$2,$3) r",
+      [club,"start_session","test-session-key"]);
+    const duplicate = await db.query<{r:{id:string;duplicate:boolean}}>("select dashboard_request_gaming_session_command($1,$2,$3) r",
+      [club,"start_session","test-session-key"]);
+    expect(duplicate.rows[0]?.r).toMatchObject({id:first.rows[0]?.r.id,duplicate:true});
+    await expect(db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+      [club,"end_session_recap","test-session-key"])).rejects.toThrow(/IDEMPOTENCY_KEY_CONFLICT/);
+    await expect(db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+      [club,"end_session_recap","another-session-key"])).rejects.toThrow(/CONTRADICTORY_PENDING_COMMAND/);
+    await expect(db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+      [other,"start_session","test-session-key"])).rejects.toThrow(/UNAUTHORIZED/);
+    await db.query("delete from gaming_session_commands where club_id=$1",[club]);
+  });
+
+  it("enforces roles and administrator access for session commands and audits accepted requests",async()=>{
+    await db.query("insert into dashboard_administrators(auth_user_id,club_id) values($1,$2) on conflict do nothing",[admin,club]);
+    await db.exec("set role anon");
+    try {
+      await expect(db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+        [club,"start_session","anonymous-session-key"])).rejects.toThrow(/permission denied/i);
+    } finally { await db.exec("reset role"); }
+    await db.exec(`select set_config('request.jwt.claim.sub','${outsider}',false); set role authenticated`);
+    try {
+      await expect(db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+        [club,"start_session","outsider-session-key"])).rejects.toThrow(/UNAUTHORIZED/);
+      await expect(db.query("select * from gaming_session_commands")).rejects.toThrow(/permission denied/i);
+    } finally { await db.exec("reset role"); }
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false); set role authenticated`);
+    try {
+      await db.query("select dashboard_request_gaming_session_command($1,$2,$3)",
+        [club,"start_session","audited-session-key"]);
+    } finally { await db.exec("reset role"); }
+    const audit=await db.query<{n:number}>(
+      "select count(*)::int n from runtime_configuration_audit where club_id=$1 and auth_user_id=$2 and setting_key='MANUAL_GAMING_SESSION'",
+      [club,admin]);
+    expect(audit.rows[0]?.n).toBeGreaterThanOrEqual(1);
+    await db.query("delete from gaming_session_commands where club_id=$1",[club]);
+  });
+
+  it("uses supported current-season observations and marks unsupported values unverified",async()=>{
+    await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
+    await db.query(`insert into division_observations(club_id,observed_at,source,raw_division,valid)
+      values ($1,now()-interval '2 minutes','currentSeasonLeaderboard/search','4'::jsonb,true),
+             ($1,now()-interval '1 minute','allTimeLeaderboard/search','5'::jsonb,true)`,[club]);
+    const first = await db.query<{r:{division:{division:string;status:string}}}>("select dashboard_get_overview($1) r",[club]);
+    expect(first.rows[0]?.r.division).toMatchObject({division:"Division 3",status:"verified"});
+    await db.query(`insert into division_observations(club_id,observed_at,source,raw_division,valid)
+      values ($1,now(),'currentSeasonLeaderboard/search','7'::jsonb,true)`,[club]);
+    const unsupported = await db.query<{r:{division:{division?:string;status:string}}}>("select dashboard_get_overview($1) r",[club]);
+    expect(unsupported.rows[0]?.r.division.status).toBe("unverified");
+    expect(unsupported.rows[0]?.r.division.division).toBeUndefined();
+  });
+
   it("applies runtime updates atomically and records audit history",async()=>{
     await db.exec(`select set_config('request.jwt.claim.sub','${admin}',false)`);
     const update=await db.query<{r:unknown}>(

@@ -3,23 +3,13 @@ import { performanceConfigFromEnv } from "../src/config/performance.js";
 import { createSupabaseClient } from "../src/database/client.js";
 import { createProductionRepository, clubIdentityFromEnv } from "../src/database/factory.js";
 import { weightedTweetLength } from "../src/generation/tweet-length.js";
+import { TemplateGenerator } from "../src/generation/template.generator.js";
 import { characterOverrides, publicPlayerNames } from "../src/services/ea-members.js";
 import { aggregatePlayerStandouts, formatPlayerStandouts } from "../src/services/player-standouts.js";
 import { formatRecapDateRange } from "../src/services/recap-dates.js";
-import { weeklyReportWindowForWeek } from "../src/services/weekly-calendar.js";
+import { summarizeSession } from "../src/services/session-recap.js";
+import { latestWeeklyReportWindow } from "../src/services/weekly-calendar.js";
 import type { Match } from "../src/types/index.js";
-
-function weekKey(timestamp: string, timezone: string): string {
-  const date = new Date(timestamp);
-  if (!Number.isFinite(date.getTime())) throw new Error("The latest archived match has an invalid timestamp.");
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit"
-  }).formatToParts(date);
-  const value = (type: string) => Number(parts.find(part => part.type === type)?.value);
-  const local = new Date(Date.UTC(value("year"), value("month") - 1, value("day")));
-  local.setUTCDate(local.getUTCDate() - (local.getUTCDay() + 6) % 7);
-  return local.toISOString().slice(0, 10);
-}
 
 function render(period: "SESSION" | "WEEKLY", matches: Match[], label: string,
   names: Map<string, string>, minimum: number): void {
@@ -30,9 +20,27 @@ function render(period: "SESSION" | "WEEKLY", matches: Match[], label: string,
   const zero = reported.filter(player => player.assists === 0).length;
   const missing = players.filter(player => player.assists === undefined || player.assists === null).length;
   const invalid = players.length - reported.length - missing;
-  const text = formatPlayerStandouts(aggregatePlayerStandouts(eligible, names, minimum), period, label);
+  const leaders = aggregatePlayerStandouts(eligible, names, minimum,
+    { minimumPassAttempts: period === "WEEKLY" ? 50 : 20 });
+  const text = formatPlayerStandouts(leaders, period, label);
+  const summary = summarizeSession(eligible);
   console.log(`\n${period} archive preview: ${eligible.length} competitive matches; `
     + `assists: ${reported.length} reported (${zero} zero), ${missing} missing, ${invalid} invalid; rating minimum ${minimum}.`);
+  console.log(`Team: ${summary.matches} matches, ${summary.wins}-${summary.draws}-${summary.losses}, `
+    + `${summary.goalsFor} scored, ${summary.goalsAgainst} conceded.`);
+  const teamText = new TemplateGenerator().generate({
+    id: `preview:${period}`, type: period === "SESSION" ? "SESSION_RECAP" : "WEEKLY_RECAP", priority: 5,
+    data: { ...summary, recap: summary, recapDateLabel: label }
+  });
+  console.log(`Team template (${weightedTweetLength(teamText)} weighted characters):\n${teamText}`);
+  for (const field of ["passes", "passAttempts", "interceptions"] as const) {
+    const known = players.filter(player => Number.isSafeInteger(player[field]) && (player[field] ?? -1) >= 0).length;
+    console.log(`${field}: ${known}/${players.length} player appearances have reported values.`);
+  }
+  console.log("Interceptions withheld: the provider's event ID is community-derived, not verified by EA.");
+  console.log("Complete available category results:");
+  for (const leader of leaders) console.log(`  ${leader.category}: ${leader.names.join(" & ")} (${leader.value}${leader.category === "passingAccuracy" ? "%" : ""})`);
+  console.log("Overall award withheld: archived roles are not match-level and the scoring model has not passed coverage/fairness validation.");
   if (text) console.log(`${weightedTweetLength(text)} weighted characters:\n${text}`);
   else console.log("No reproducible public standout lines are available for this period.");
 }
@@ -42,10 +50,10 @@ async function main(): Promise<void> {
   const repository = createProductionRepository(env);
   const client = createSupabaseClient(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY);
   if (!client) throw new Error("Supabase configuration is required for archive previews.");
-  const sessionQuery = client.from("gaming_sessions").select("start_at,end_at,match_ids,active")
-    .eq("club_id", clubIdentityFromEnv(env).id).order("start_at", { ascending: false }).limit(1).maybeSingle();
-  const [recent, members, sessionResult] = await Promise.all([
-    repository.getMatches(1), repository.getEaMemberState(), sessionQuery
+  const sessionQuery = client.from("gaming_sessions").select("start_at,end_at,match_ids,active,coverage_incomplete")
+    .eq("club_id", clubIdentityFromEnv(env).id).eq("active", false).order("start_at", { ascending: false }).limit(1).maybeSingle();
+  const [members, sessionResult] = await Promise.all([
+    repository.getEaMemberState(), sessionQuery
   ]);
   if (sessionResult.error) throw new Error(`Read-only session lookup failed: ${sessionResult.error.message}`);
   const names = publicPlayerNames(members, characterOverrides(env.CHARACTER_NAME_OVERRIDES));
@@ -68,21 +76,31 @@ async function main(): Promise<void> {
       const timestamps = selected.map(match => match.completedAt).sort();
       const label = formatRecapDateRange(timestamps[0]!, timestamps[timestamps.length - 1]!, env.TIMEZONE);
       console.log(`Latest archived session is ${session.active ? "active" : "closed"}.`);
+      console.log(`Stored session coverage flag: ${session.coverage_incomplete === true ? "incomplete" : "not marked incomplete"}; publication eligibility has not been independently checked.`);
       render("SESSION", selected, label, names, performanceConfigFromEnv(env).recap.minRatedAppearances);
     } else console.log("\nLatest archived session has no match IDs.");
   } else console.log("\nNo archived session is available.");
 
-  if (!recent[0]) {
-    console.log("\nNo archived matches are available for a weekly preview.");
-    return;
+  const window = latestWeeklyReportWindow(new Date(), env.TIMEZONE, env.WEEKLY_RECAP_POST_TIME);
+  const matches: Match[] = [];
+  let offset = 0;
+  while (true) {
+    const page = await repository.getMatchesInInterval(window.startAt, window.endAt, offset, 500);
+    matches.push(...page.matches);
+    if (!page.hasMore) break;
+    if (page.matches.length === 0) throw new Error("Weekly archive pagination is incomplete.");
+    offset += page.matches.length;
   }
-  const window = weeklyReportWindowForWeek(weekKey(recent[0].completedAt, env.TIMEZONE), env.TIMEZONE);
-  const candidates = await repository.getMatchesBetween(
-    new Date(Date.parse(window.startAt) - 1).toISOString(), window.endAt
-  );
-  const matches = candidates.filter(match => Date.parse(match.completedAt) >= Date.parse(window.startAt)
-    && Date.parse(match.completedAt) < Date.parse(window.endAt));
-  console.log(`\nWeek containing the latest archived match (${window.weekKey}); it may be incomplete.`);
+  const [report, state, sync] = await Promise.all([
+    repository.getWeeklyReport(window.weekKey), repository.getState(), repository.getSyncState()
+  ]);
+  console.log(`\nLatest completed week (${window.weekKey}); stored report status: ${report?.status ?? "unavailable"}${report?.reason ? ` (${report.reason})` : ""}.`);
+  console.log(`Archive baseline: ${state?.baselineEstablishedAt ?? "unavailable"}; latest full reconciliation: ${sync.lastFullAt ?? "unavailable"}; `
+    + `overlapping recorded gaps: ${sync.gaps.filter(gap => Date.parse(gap.startAt) < Date.parse(window.endAt)
+      && Date.parse(gap.endAt) > Date.parse(window.startAt)).length}.`);
+  if (!state?.baselineEstablishedAt || Date.parse(state.baselineEstablishedAt) > Date.parse(window.startAt)) {
+    console.log("INCOMPLETE WEEK: the archive baseline does not cover the full reporting interval. Results are illustrative and must not be published.");
+  }
   render("WEEKLY", matches, formatRecapDateRange(window.startAt, window.displayEndAt, env.TIMEZONE),
     names, env.WEEKLY_MIN_RATED_APPEARANCES);
 }
