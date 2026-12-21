@@ -31,6 +31,7 @@ import {
 } from "./observability/index.js";
 import type { NotificationProvider } from "./observability/notification-processor.js";
 import { applyRuntimeOverrides } from "./config/runtime.js";
+import { acquireWorkerLock, LOCK_NAME, LOCK_TTL_SECONDS } from "./worker-lock.js";
 
 export async function main(options: {
   env?: Env;
@@ -231,14 +232,20 @@ export async function main(options: {
     void task.then(() => inFlight.delete(task), () => inFlight.delete(task));
     return task;
   };
-  const LOCK_NAME = "fr3sh-bot-worker";
-  const LOCK_TTL_SECONDS = 120;
+  const scheduled = (task: () => Promise<void>) => () => {
+    void track(task()).catch(error => logger.error({ err: error }, "Worker scheduled task failed"));
+  };
+  const startupAbort = new AbortController();
+  let finishStartup!: () => void;
+  const startupDone = new Promise<void>(resolve => { finishStartup = resolve; });
+  let lockAttempted = false;
 
   const schedulePoll = () => {
     if (stopping) return;
     const intervalMinutes = pollJob.getInterval();
     const generation = pollScheduleGeneration;
-    pollTimer = setTimeout(async () => {
+    pollTimer = setTimeout(scheduled(async () => {
+      if (stopping) return;
       if (sessionCommandBusy) {
         if (generation === pollScheduleGeneration) schedulePoll();
         return;
@@ -272,12 +279,13 @@ export async function main(options: {
       }
       await saveWorkerHealth("running");
       if (generation === pollScheduleGeneration) schedulePoll();
-    }, intervalMinutes * 60_000);
+    }), intervalMinutes * 60_000);
   };
 
   const scheduleQueue = () => {
     if (stopping) return;
-    queueTimer = setTimeout(async () => {
+    queueTimer = setTimeout(scheduled(async () => {
+      if (stopping) return;
       loopProgress.queueStartedAt = Date.now();
       try {
         const expired = await track(repository.expireDivisionTransitions(new Date().toISOString(), disabledDivisionDirections(env)));
@@ -288,6 +296,7 @@ export async function main(options: {
           ...(error instanceof RepositoryError ? { operation: error.operation, code: error.code } : {}) },
         "Could not finalize expired division transitions");
       }
+      if (stopping) return;
       try {
         const item = await track(queueWorker.processOne());
         if (item) {
@@ -318,12 +327,13 @@ export async function main(options: {
       loopProgress.lastQueueCycleAt = Date.now();
       loopProgress.lastSuccessfulQueueCycleAt = new Date().toISOString();
       scheduleQueue();
-    }, env.QUEUE_CHECK_INTERVAL_SECONDS * 1000);
+    }), env.QUEUE_CHECK_INTERVAL_SECONDS * 1000);
   };
 
   const scheduleWeeklyRecap = () => {
     if (stopping) return;
-    weeklyTimer = setTimeout(async () => {
+    weeklyTimer = setTimeout(scheduled(async () => {
+      if (stopping) return;
       try {
         const result = await track(weeklyRecapJob.run());
         loopProgress.lastWeeklyEvaluationAt = new Date().toISOString();
@@ -343,12 +353,13 @@ export async function main(options: {
         logger.error({ err: error }, "Weekly recap scheduling failed");
       }
       scheduleWeeklyRecap();
-    }, 5 * 60_000);
+    }), 5 * 60_000);
   };
 
   const scheduleNotifications = (delayMs = 5_000) => {
     if (stopping || !notificationProcessor) return;
-    notificationTimer = setTimeout(async () => {
+    notificationTimer = setTimeout(scheduled(async () => {
+      if (stopping) return;
       try {
         const item = await track(notificationProcessor.processOne());
         if (item) logger.info({ notificationId: item.id, status: item.status }, "Operational notification processed");
@@ -357,7 +368,7 @@ export async function main(options: {
         logger.error({ err: error }, "Operational notification processing failed");
         scheduleNotifications(30_000);
       }
-    }, delayMs);
+    }), delayMs);
   };
 
   let appliedRuntimeRevision = -1;
@@ -439,11 +450,12 @@ export async function main(options: {
   };
   const scheduleRuntimeConfig = () => {
     if (stopping) return;
-    runtimeTimer = setTimeout(async () => {
+    runtimeTimer = setTimeout(scheduled(async () => {
+      if (stopping) return;
       await track(refreshRuntimeConfig());
       await track(processSessionCommands());
       scheduleRuntimeConfig();
-    }, 60_000);
+    }), 60_000);
   };
   const processSessionCommands = async () => {
     if (stopping || sessionCommandBusy || !loopProgress.lockOwned) return;
@@ -465,57 +477,52 @@ export async function main(options: {
   const shutdown = (signal: string): Promise<void> => {
     if (shutdownTask) return shutdownTask;
     stopping = true;
+    startupAbort.abort();
     if (pollTimer) clearTimeout(pollTimer);
     if (queueTimer) clearTimeout(queueTimer);
     if (weeklyTimer) clearTimeout(weeklyTimer);
     if (notificationTimer) clearTimeout(notificationTimer);
     if (runtimeTimer) clearTimeout(runtimeTimer);
-    if (heartbeat.timer) clearInterval(heartbeat.timer);
     externalHeartbeat?.stop();
-    shutdownTask = Promise.allSettled([...inFlight, ...(dispatcher ? [dispatcher.stop()] : [])])
-      .then(async () => {
-        await saveWorkerHealth("stopped", { at: new Date().toISOString(), reason: signal });
-        await repository.releaseLock(LOCK_NAME, workerId);
-      })
-      .catch(error => logger.error({ err: error }, "Failed to release worker lock"))
-      .finally(() => logger.info({ signal }, "Fr3sh FC bot shutting down"));
+    shutdownTask = (async () => {
+      try {
+        await startupDone;
+        while (inFlight.size) await Promise.allSettled([...inFlight]);
+        if (heartbeat.timer) clearInterval(heartbeat.timer);
+        if (dispatcher) await dispatcher.stop();
+        if (loopProgress.lockOwned) {
+          await saveWorkerHealth("stopped", { at: new Date().toISOString(), reason: signal });
+        }
+      } catch (error) {
+        logger.error({ err: error }, "Worker shutdown cleanup failed");
+        process.exitCode = 1;
+      } finally {
+        if (heartbeat.timer) clearInterval(heartbeat.timer);
+        if (lockAttempted) {
+          try {
+            await operationalRepository.releaseLock(LOCK_NAME, workerId);
+            loopProgress.lockOwned = false;
+          } catch (error) {
+            logger.error({ err: error }, "Failed to release worker lock; it must expire naturally");
+            process.exitCode = 1;
+          }
+        }
+      }
+    })().finally(() => {
+      process.removeListener("SIGINT", onSigint);
+      process.removeListener("SIGTERM", onSigterm);
+      logger.info({ signal }, "Fr3sh FC bot shutting down");
+    });
     return shutdownTask;
   };
 
+  const onSigint = () => { void shutdown("SIGINT"); };
+  const onSigterm = () => { void shutdown("SIGTERM"); };
   if (options.installSignalHandlers !== false) {
-    process.once("SIGINT", () => { void shutdown("SIGINT"); });
-    process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
+    process.once("SIGINT", onSigint);
+    process.once("SIGTERM", onSigterm);
   }
 
-  // Fail fast: the worker needs reachable storage, an exclusive lock, and an established baseline.
-  try {
-    await repository.ping();
-    await repository.ensureClub();
-    if (stopping) return;
-    if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
-      logger.error("Another worker holds the lock; refusing to start a second worker.");
-      process.exitCode = 1;
-      return;
-    }
-    if (stopping) {
-      await repository.releaseLock(LOCK_NAME, workerId);
-      return;
-    }
-    if (!(await repository.getState())?.baselineEstablishedAt) {
-      await repository.releaseLock(LOCK_NAME, workerId);
-      logger.error("No baseline exists. Run `npm run bot:init-baseline -- --confirm` once before starting the worker.");
-      process.exitCode = 1;
-      return;
-    }
-    if (stopping) {
-      await repository.releaseLock(LOCK_NAME, workerId);
-      return;
-    }
-  } catch (error) {
-    logger.error({ err: error }, "Persistent storage is unavailable; refusing to start without it");
-    process.exitCode = 1;
-    return;
-  }
   let lastHeartbeatAt = new Date().toISOString();
   const saveWorkerHealth = async (state: "starting" | "running" | "healthy" | "degraded" | "unhealthy" | "stopped" | "stale" | "disabled" | "unknown", shutdown?: { at: string; reason: string }) => {
     if (!env.OBSERVABILITY_ENABLED) return;
@@ -568,108 +575,147 @@ export async function main(options: {
       logger.warn({ err: error }, "Could not persist worker health");
     }
   };
-  loopProgress.lockOwned = true;
-  loopProgress.lastLockConfirmedAt = Date.now();
-  await saveWorkerHealth("running");
   let lockHeartbeatRunning = false;
-  heartbeat.timer = setInterval(() => {
-    if (stopping || lockHeartbeatRunning) return;
-    lockHeartbeatRunning = true;
-    void track((async () => {
-      try {
-        if (!(await repository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
+  const startLockHeartbeat = () => {
+    heartbeat.timer = setInterval(() => {
+      if (!loopProgress.lockOwned || lockHeartbeatRunning) return;
+      lockHeartbeatRunning = true;
+      void track((async () => {
+        try {
+          if (!(await operationalRepository.acquireLock(LOCK_NAME, workerId, LOCK_TTL_SECONDS))) {
+            loopProgress.lockOwned = false;
+            logger.error("Worker lock lost; stopping to avoid overlapping workers.");
+            if (incidentManager) void track(incidentManager.signal("lock_lost"));
+            process.exitCode = 1;
+            shutdown("LOCK_LOST");
+          } else {
+            loopProgress.lockOwned = true;
+            loopProgress.lastLockConfirmedAt = Date.now();
+            lastHeartbeatAt = new Date().toISOString();
+            await saveWorkerHealth("running");
+          }
+        } catch (error) {
           loopProgress.lockOwned = false;
-          logger.error("Worker lock lost; stopping to avoid overlapping workers.");
-          if (incidentManager) void track(incidentManager.signal("lock_lost"));
+          logger.error({ err: error }, "Worker lock heartbeat failed");
           process.exitCode = 1;
-          shutdown("LOCK_LOST");
-        } else {
-          loopProgress.lockOwned = true;
-          loopProgress.lastLockConfirmedAt = Date.now();
-          lastHeartbeatAt = new Date().toISOString();
-          await saveWorkerHealth("running");
+          shutdown("LOCK_HEARTBEAT_FAILED");
+        } finally {
+          lockHeartbeatRunning = false;
         }
-      } catch (error) {
-        loopProgress.lockOwned = false;
-        logger.error({ err: error }, "Worker lock heartbeat failed");
-        process.exitCode = 1;
-        shutdown("LOCK_HEARTBEAT_FAILED");
-      } finally {
-        lockHeartbeatRunning = false;
-      }
-    })());
-  }, 30_000);
-  externalHeartbeat.start(() => ({
-    lockOwned: loopProgress.lockOwned,
-    lastLockConfirmedAt: loopProgress.lastLockConfirmedAt,
-    lastQueueCycleAt: loopProgress.lastQueueCycleAt,
-    queueStartedAt: loopProgress.queueStartedAt,
-    pollStartedAt: loopProgress.pollStartedAt,
-    stopping
-  }));
+      })());
+    }, 30_000);
+  };
 
-  await track(refreshRuntimeConfig());
-  await track(processSessionCommands());
-  if (stopping) return;
-  logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: publisher.canPublish }, "Fr3sh FC bot started");
-  try {
-    const providerCheck = await provider.check();
-    logger.info({ ok: providerCheck.ok, detail: providerCheck.detail }, "Data provider check");
-  } catch (error) {
-    logger.error({ err: error }, "Data provider check failed");
-  }
-
-  if (stopping) return;
-  loopProgress.pollStartedAt = Date.now();
-  loopProgress.lastPollingAttemptAt = new Date().toISOString();
-  try {
-    const initial = await track(pollJob.run());
-    loopProgress.pollStartedAt = undefined;
-    if (!initial.backoffUntil) {
-      loopProgress.lastSuccessfulEaPollAt = new Date().toISOString();
-      loopProgress.consecutivePollingFailures = 0;
-      if (env.FC_DATA_PROVIDER === "ea") await incidentManager?.signal("ea_recovered");
-    } else {
-      loopProgress.backoffUntil = initial.backoffUntil;
+  const start = async () => {
+    await repository.ping();
+    await repository.ensureClub();
+    if (stopping) return;
+    lockAttempted = true;
+    const lockResult = await acquireWorkerLock(operationalRepository, workerId, startupAbort.signal, logger);
+    if (lockResult === "timeout") {
+      process.exitCode = 1;
+      void shutdown("LOCK_STARTUP_TIMEOUT");
+      return;
     }
-    if (initial.newMatches > 0) loopProgress.lastSuccessfulMatchIngestionAt = new Date().toISOString();
-    if (incidentManager) try {
-      const sync = await repository.getSyncState();
-      if (sync.lastFullAt) loopProgress.lastSuccessfulReconciliationAt = sync.lastFullAt;
-      await incidentManager.evaluateCoverageGaps(sync.gaps);
+    if (lockResult !== "acquired") return;
+    loopProgress.lockOwned = true;
+    loopProgress.lastLockConfirmedAt = Date.now();
+    startLockHeartbeat();
+    if (stopping) return;
+    if (!(await repository.getState())?.baselineEstablishedAt) {
+      logger.error("No baseline exists. Run `npm run bot:init-baseline -- --confirm` once before starting the worker.");
+      process.exitCode = 1;
+      void shutdown("INITIALIZATION_FAILED");
+      return;
+    }
+    if (stopping) return;
+    await saveWorkerHealth("running");
+    if (stopping) return;
+    externalHeartbeat.start(() => ({
+      lockOwned: loopProgress.lockOwned,
+      lastLockConfirmedAt: loopProgress.lastLockConfirmedAt,
+      lastQueueCycleAt: loopProgress.lastQueueCycleAt,
+      queueStartedAt: loopProgress.queueStartedAt,
+      pollStartedAt: loopProgress.pollStartedAt,
+      stopping
+    }));
+
+    await track(refreshRuntimeConfig());
+    await track(processSessionCommands());
+    if (stopping) return;
+    logger.info({ provider: provider.name, dryRun: env.DRY_RUN, botEnabled: publisher.canPublish }, "Fr3sh FC bot started");
+    try {
+      const providerCheck = await provider.check();
+      logger.info({ ok: providerCheck.ok, detail: providerCheck.detail }, "Data provider check");
     } catch (error) {
-      logger.warn({ err: error }, "Could not evaluate persisted match coverage");
+      logger.error({ err: error }, "Data provider check failed");
     }
-    logger.info({ ...initial, mode: pollJob.currentMode, intervalMinutes: pollJob.getInterval() }, "Initial polling cycle completed");
-  } catch (error) {
-    loopProgress.pollStartedAt = undefined;
-    loopProgress.consecutivePollingFailures++;
-    loopProgress.backoffUntil = (await repository.getState().catch(() => null))?.backoffUntil;
-    logger.error({ err: error }, "Initial polling cycle failed");
-  }
+
+    if (stopping) return;
+    loopProgress.pollStartedAt = Date.now();
+    loopProgress.lastPollingAttemptAt = new Date().toISOString();
+    try {
+      const initial = await track(pollJob.run());
+      loopProgress.pollStartedAt = undefined;
+      if (!initial.backoffUntil) {
+        loopProgress.lastSuccessfulEaPollAt = new Date().toISOString();
+        loopProgress.consecutivePollingFailures = 0;
+        if (env.FC_DATA_PROVIDER === "ea") await incidentManager?.signal("ea_recovered");
+      } else {
+        loopProgress.backoffUntil = initial.backoffUntil;
+      }
+      if (initial.newMatches > 0) loopProgress.lastSuccessfulMatchIngestionAt = new Date().toISOString();
+      if (incidentManager) try {
+        const sync = await repository.getSyncState();
+        if (sync.lastFullAt) loopProgress.lastSuccessfulReconciliationAt = sync.lastFullAt;
+        await incidentManager.evaluateCoverageGaps(sync.gaps);
+      } catch (error) {
+        logger.warn({ err: error }, "Could not evaluate persisted match coverage");
+      }
+      logger.info({ ...initial, mode: pollJob.currentMode, intervalMinutes: pollJob.getInterval() }, "Initial polling cycle completed");
+    } catch (error) {
+      loopProgress.pollStartedAt = undefined;
+      loopProgress.consecutivePollingFailures++;
+      loopProgress.backoffUntil = (await repository.getState().catch(() => null))?.backoffUntil;
+      logger.error({ err: error }, "Initial polling cycle failed");
+    }
+    if (stopping) return;
+    try {
+      const weekly = await track(weeklyRecapJob.run());
+      loopProgress.lastWeeklyEvaluationAt = new Date().toISOString();
+      if (weekly.weekKey) {
+        await incidentManager?.evaluateWeeklyReport(weekly);
+        const report = incidentManager ? await repository.getWeeklyReport(weekly.weekKey) : undefined;
+        if (report) await incidentManager?.evaluateWeeklyDelay({
+          scheduledAt: report.scheduledAt,
+          weekKey: report.weekKey,
+          status: report.status
+        });
+      }
+      if (weekly.status !== "not_due" && weekly.status !== "disabled") logger.info({ ...weekly }, "Initial weekly recap check completed");
+    } catch (error) {
+      logger.error({ err: error }, "Initial weekly recap check failed");
+    }
+    pollSchedulerStarted = true;
+    schedulePoll();
+    scheduleQueue();
+    scheduleWeeklyRecap();
+    scheduleNotifications();
+    scheduleRuntimeConfig();
+    return { shutdown };
+  };
+  let worker: Awaited<ReturnType<typeof start>>;
   try {
-    const weekly = await track(weeklyRecapJob.run());
-    loopProgress.lastWeeklyEvaluationAt = new Date().toISOString();
-    if (weekly.weekKey) {
-      await incidentManager?.evaluateWeeklyReport(weekly);
-      const report = incidentManager ? await repository.getWeeklyReport(weekly.weekKey) : undefined;
-      if (report) await incidentManager?.evaluateWeeklyDelay({
-        scheduledAt: report.scheduledAt,
-        weekKey: report.weekKey,
-        status: report.status
-      });
-    }
-    if (weekly.status !== "not_due" && weekly.status !== "disabled") logger.info({ ...weekly }, "Initial weekly recap check completed");
+    worker = await start();
   } catch (error) {
-    logger.error({ err: error }, "Initial weekly recap check failed");
+    logger.error({ err: error }, "Worker initialization failed");
+    process.exitCode = 1;
+    void shutdown("INITIALIZATION_FAILED");
+  } finally {
+    finishStartup();
   }
-  pollSchedulerStarted = true;
-  schedulePoll();
-  scheduleQueue();
-  scheduleWeeklyRecap();
-  scheduleNotifications();
-  scheduleRuntimeConfig();
-  return { shutdown };
+  if (shutdownTask) await shutdownTask;
+  return worker;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

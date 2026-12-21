@@ -1,6 +1,12 @@
 # Production deployment
 
-Deploy one always-on Node.js 22+ worker process. Multiple replicas are not required; the database lock rejects a second worker, but production orchestration should still keep one active instance.
+Deploy one always-on Node.js 22+ worker process. Multiple replicas are not required; the database lock permits only one active worker.
+
+During a rolling deployment, the replacement waits up to 180 seconds for the `fr3sh-bot-worker` lock, retrying with backoff from 1 to 10 seconds. It starts no polling, publishing, session-command or notification loops before acquiring the lock. The 120-second lease is normally renewed every 30 seconds; an unresponsive worker's lease can expire naturally. Persistent contention causes a logged startup timeout and exit code 1. Never manually remove or overwrite an unexpired lock to accelerate deployment.
+
+Configure Railway to send SIGTERM and allow enough shutdown grace for the longest in-flight operation and lock release. The old worker stops scheduling new work and continues renewing its lease while operations drain. Configure startup health checks and deployment timeouts to allow at least the 180-second acquisition window plus initialization and request time, and ensure the old deployment is signaled to stop rather than kept running indefinitely. If the host forcibly kills a worker, the replacement may need to wait for lease expiry; ambiguous publications remain subject to the existing review protections. A database outage or a process paused beyond its lease cannot be fenced by the worker lock alone.
+
+For the first rollout from commit `14f18aa204ba2b2b64ac9115bc7e5678aa02e47a`, stop the old worker and wait for its process to exit before starting the replacement: that version does not renew its lease while draining and may release the lock before all lifecycle work finishes. The improved rolling handover applies once the old worker also runs the new version.
 
 ## Release procedure
 
@@ -14,7 +20,7 @@ Deploy one always-on Node.js 22+ worker process. Multiple replicas are not requi
    npm run build
    ```
 
-2. Stop the existing worker gracefully and confirm it releases its lock. Preserve the existing database and token-encryption key.
+2. Stop the existing worker gracefully and confirm it releases its lock, or use a rolling deployment with the handover settings above. Preserve the existing database and token-encryption key.
 3. Review and apply `supabase/migrations/20261220000000_observability_v130.sql` to the intended Supabase project using the approved migration process. Apply earlier migrations first. Do not apply production migrations without an approved change window and backup.
 4. Set the required production variables from [configuration](configuration.md) in the host's secret manager. Do not place secrets in source control or build arguments.
 5. Deploy the build artifact and run `npm start` under a process supervisor configured for automatic restart and graceful `SIGTERM`.

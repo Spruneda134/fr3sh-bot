@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { loadEnv } from "../src/config/env.js";
 import { SupabaseRepository } from "../src/database/supabase.repository.js";
 import { main } from "../src/index.js";
+import { QueueWorker } from "../src/queue/queue.worker.js";
 import {
   createObservabilityRuntime,
   boundedFetch,
@@ -471,6 +472,193 @@ describe("production observability wiring", () => {
       release(new Response(JSON.stringify({ acquired: true }), { status: 200, headers: { "content-type": "application/json" } }));
       vi.useRealTimers();
       await worker?.shutdown("TEST");
+    }
+  }, 30_000);
+
+  it("drains in-flight publishing before handing the lock to a waiting worker", async () => {
+    let finishPublication!: () => void;
+    let publicationStarted!: () => void;
+    const started = new Promise<void>(resolve => { publicationStarted = resolve; });
+    const blocked = new Promise<void>(resolve => { finishPublication = resolve; });
+    const publish = vi.spyOn(QueueWorker.prototype, "processOne").mockImplementation(async () => {
+      publicationStarted();
+      await blocked;
+      return null;
+    });
+    let contentionObserved!: () => void;
+    const contention = new Promise<void>(resolve => { contentionObserved = resolve; });
+    const secondCalls: string[] = [];
+    const secondFetch: typeof fetch = async (input, init) => {
+      const name = new URL(input instanceof Request ? input.url : input.toString()).pathname.split("/").pop() ?? "";
+      secondCalls.push(name);
+      const response = await fetcher(input, init);
+      if (name === "bot_acquire_lock" && !(await response.clone().json() as { acquired: boolean }).acquired) {
+        contentionObserved();
+      }
+      return response;
+    };
+    let firstAcquisitions = 0;
+    const firstFetch: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_acquire_lock")) firstAcquisitions++;
+      return fetcher(input, init);
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const first = await main({ env: config(), fetcher: firstFetch, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false });
+    let second: Awaited<ReturnType<typeof main>>;
+    try {
+      await vi.advanceTimersByTimeAsync(15_000);
+      await started;
+      const stopping = first!.shutdown("SIGTERM");
+      const starting = main({ env: config(), fetcher: secondFetch, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false });
+      await contention;
+      await vi.advanceTimersByTimeAsync(150_000);
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(secondCalls).not.toContain("bot_get_state");
+      expect(secondCalls).not.toContain("bot_get_gaming_session_commands");
+      expect(secondCalls).not.toContain("bot_claim_notification");
+      expect(secondCalls).not.toContain("bot_claim_tweet");
+      expect(firstAcquisitions).toBeGreaterThanOrEqual(6);
+      finishPublication();
+      await stopping;
+      await vi.advanceTimersByTimeAsync(10_000);
+      second = await starting;
+      expect(second).toBeDefined();
+      expect(secondCalls).toContain("bot_get_state");
+      expect(publish).toHaveBeenCalledTimes(1);
+    } finally {
+      finishPublication();
+      vi.useRealTimers();
+      await first?.shutdown("TEST");
+      await second?.shutdown("TEST");
+      publish.mockRestore();
+    }
+  }, 30_000);
+
+  it("times out on persistent contention without starting work or releasing the other worker's lock", async () => {
+    const seed = new SupabaseRepository(ctx.client, CLUB);
+    await seed.acquireLock("fr3sh-bot-worker", "old-worker", 120);
+    await ctx.db.exec("update worker_locks set expires_at = now() + interval '1 day'");
+    let attempted!: () => void;
+    const attempt = new Promise<void>(resolve => { attempted = resolve; });
+    const isolatedFetch = fetcher;
+    const contenderFetch: typeof fetch = async (input, init) => {
+      const response = await isolatedFetch(input, init);
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_acquire_lock")) attempted();
+      return response;
+    };
+    const oldExitCode = process.exitCode;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const starting = main({ env: config(), fetcher: contenderFetch, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false });
+      await attempt;
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(await starting).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect((await ctx.db.query<{ holder: string }>("select holder from worker_locks")).rows).toEqual([{ holder: "old-worker" }]);
+      expect(calls).not.toContain("bot_get_state");
+      expect(calls).not.toContain("bot_get_gaming_session_commands");
+      expect(calls).not.toContain("bot_claim_notification");
+      expect(calls).not.toContain("bot_claim_tweet");
+    } finally {
+      process.exitCode = oldExitCode;
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
+  it("interrupts a waiting startup on SIGTERM without touching the old worker's lock", async () => {
+    const seed = new SupabaseRepository(ctx.client, CLUB);
+    await seed.acquireLock("fr3sh-bot-worker", "old-worker", 120);
+    let attempted!: () => void;
+    const attempt = new Promise<void>(resolve => { attempted = resolve; });
+    const isolatedFetch = fetcher;
+    const contenderFetch: typeof fetch = async (input, init) => {
+      const response = await isolatedFetch(input, init);
+      if (new URL(input instanceof Request ? input.url : input.toString()).pathname.endsWith("/bot_acquire_lock")) attempted();
+      return response;
+    };
+    const starting = main({ env: config(), fetcher: contenderFetch, notificationProvider: { send: async () => ({ accepted: true }) } });
+    await attempt;
+    const handler = process.listeners("SIGTERM").at(-1);
+    expect(handler).toBeDefined();
+    handler!("SIGTERM");
+    expect(await starting).toBeUndefined();
+    expect((await ctx.db.query<{ holder: string }>("select holder from worker_locks")).rows).toEqual([{ holder: "old-worker" }]);
+    expect(calls).not.toContain("bot_get_state");
+  }, 30_000);
+
+  it("releases an acquired lock if initialization fails", async () => {
+    const isolatedFetch = fetcher;
+    const failingState: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_get_state")) {
+        return new Response(JSON.stringify({ message: "simulated initialization failure" }), {
+          status: 400, headers: { "content-type": "application/json" }
+        });
+      }
+      return isolatedFetch(input, init);
+    };
+    const oldExitCode = process.exitCode;
+    try {
+      expect(await main({ env: config(), fetcher: failingState, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false })).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect((await ctx.db.query("select * from worker_locks")).rows).toHaveLength(0);
+    } finally {
+      process.exitCode = oldExitCode;
+    }
+  }, 30_000);
+
+  it("releases its own possible lock when an acquisition response is lost", async () => {
+    const isolatedFetch = fetcher;
+    const lostResponse: typeof fetch = async (input, init) => {
+      const response = await isolatedFetch(input, init);
+      if (new URL(input instanceof Request ? input.url : input.toString()).pathname.endsWith("/bot_acquire_lock")) {
+        throw new Error("simulated lost lock response");
+      }
+      return response;
+    };
+    const oldExitCode = process.exitCode;
+    try {
+      expect(await main({ env: config(), fetcher: lostResponse, notificationProvider: { send: async () => ({ accepted: true }) }, installSignalHandlers: false })).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect((await ctx.db.query("select * from worker_locks")).rows).toHaveLength(0);
+      expect(calls).not.toContain("bot_get_state");
+    } finally {
+      process.exitCode = oldExitCode;
+    }
+  }, 30_000);
+
+  it("waits for an in-flight acquisition to settle on SIGTERM, then releases it without starting work", async () => {
+    let unblock!: () => void;
+    let acquired!: () => void;
+    const acquiredSignal = new Promise<void>(resolve => { acquired = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    const isolatedFetch = fetcher;
+    const delayedAcquire: typeof fetch = async (input, init) => {
+      const response = await isolatedFetch(input, init);
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/bot_acquire_lock")) {
+        acquired();
+        await blocked;
+      }
+      return response;
+    };
+    const starting = main({ env: config(), fetcher: delayedAcquire, notificationProvider: { send: async () => ({ accepted: true }) } });
+    try {
+      await acquiredSignal;
+      const handler = process.listeners("SIGTERM").at(-1);
+      expect(handler).toBeDefined();
+      handler!("SIGTERM");
+      unblock();
+      expect(await starting).toBeUndefined();
+      expect((await ctx.db.query("select * from worker_locks")).rows).toHaveLength(0);
+      expect(calls).not.toContain("bot_get_state");
+      expect(calls).not.toContain("bot_get_gaming_session_commands");
+      expect(calls).not.toContain("bot_claim_notification");
+      expect(calls).not.toContain("bot_claim_tweet");
+    } finally {
+      unblock();
     }
   }, 30_000);
 
