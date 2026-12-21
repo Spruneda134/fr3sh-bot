@@ -19,25 +19,20 @@ describe("gaming sessions", () => {
     expect(service.expire(session, new Date("2026-12-12T03:31:00Z"))?.active).toBe(false);
   });
 
-  it("starts and preserves a manual session without automatic inactivity expiry", () => {
+  it("expires even when a legacy manual override is present", () => {
     const service = new SessionsService(60);
     const now = new Date("2026-12-12T02:00:00Z");
-    const session = service.activateManual(undefined, now);
-    expect(session.active).toBe(true);
-    expect(session.manualActive).toBe(true);
-    expect(service.expire(session, new Date("2027-01-12T02:00:00Z"))?.active).toBe(true);
-    const automatic = service.deactivateManual(session, now);
-    expect(automatic?.manualActive).toBe(false);
+    const session = { ...service.update(undefined, match("m1"), now), manualActive: true };
+    expect(service.expire(session, new Date("2027-01-12T02:00:00Z"))?.active).toBe(false);
   });
 
-  it("keeps the existing manual session when a later match follows a long break", () => {
+  it("preserves the selected session while a final sync is being processed", () => {
     const service = new SessionsService(60);
     const start = new Date("2026-12-12T02:00:00Z");
-    const session = service.update(service.activateManual(undefined, start), match("m1"), start);
+    const session = service.update(undefined, match("m1"), start);
     const later = new Date("2026-12-12T04:00:00Z");
-    const updated = service.update(session, { ...match("m2"), completedAt: later.toISOString() }, later);
+    const updated = service.update(session, { ...match("m2"), completedAt: later.toISOString() }, later, true);
     expect(updated.id).toBe(session.id);
     expect(updated.matchIds).toEqual(["m1", "m2"]);
-    expect(updated.manualActive).toBe(true);
   });
 });

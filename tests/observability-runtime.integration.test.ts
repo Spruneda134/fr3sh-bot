@@ -346,7 +346,8 @@ describe("production observability wiring", () => {
       const command = await ctx.db.query<{status:string}>("select status from gaming_session_commands where club_id=$1", [CLUB.id]);
       const state = await new SupabaseRepository(ctx.client, CLUB).getState();
       expect(command.rows[0]?.status).toBe("applied");
-      expect(state?.session).toMatchObject({ active: true, manualActive: true });
+      expect(state?.session).toBeUndefined();
+      expect(state?.pollBoostAt).toBeTruthy();
       expect(state?.mode).toBe("ACTIVE");
     } finally {
       vi.useRealTimers();

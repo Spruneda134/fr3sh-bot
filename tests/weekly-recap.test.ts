@@ -102,7 +102,9 @@ describe("weekly recap evidence gating", () => {
       TIMEZONE: "America/Chicago", POST_WEEKLY_RECAPS: "true", POST_WEEKLY_STANDOUTS: "true",
       EA_MATCH_TIMESTAMP_SEMANTICS: "completion", LEGACY_MATCH_SOURCE: "ea"
     });
-    const players = [{ playerId: "p1", username: "PrivateTag", goals: 1, assists: 0, rating: 8, secondsPlayed: 5400 }];
+    const players = [{ playerId: "p1", username: "PrivateTag", matchPosition: "midfielder",
+      goals: 1, assists: 0, rating: 8, secondsPlayed: 5400, passes: 20, passAttempts: 25,
+      tackles: 2, playerOfTheMatch: false }];
     const played = Array.from({ length: 5 }, (_, i): Match => ({
       ...match(false), id: `m${i}`, matchSource: i === 0 ? undefined : "ea", playerStats: players,
       completedAt: i === 4 ? "2026-12-21T05:59:59.000Z" : `2026-12-${15 + i}T18:00:00.000Z`
@@ -119,6 +121,7 @@ describe("weekly recap evidence gating", () => {
     expect(result).toMatchObject({ status: "queued", matchCount: 5 });
     expect(repository.queue).toHaveLength(2);
     expect(repository.queue[1]?.text).toContain("⭐ Avg. rating: Ace (8.0)");
+    expect(repository.queue[1]?.text).toContain("Man of the Week: Ace");
     expect(repository.queue[1]?.text).toContain("December 14–20, 2026");
     const publish = vi.fn(async (text: string, options?: { mediaIds?: string[] }) => {
       void text; void options;

@@ -38,6 +38,7 @@ export interface PersistedState {
   activationAt: string;
   mode: PollMode;
   lastDetectedMatchAt?: string;
+  pollBoostAt?: string;
   lastProcessedMatchId?: string;
   lastProcessedMatchAt?: string;
   baselineEstablishedAt?: string;

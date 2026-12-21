@@ -117,10 +117,58 @@ describe("player standout aggregation", () => {
     expect(leader(leaders, "passingAccuracy")).toMatchObject({ names: ["Bo"], value: 90.9 });
     expect(leader(leaders, "interceptions")).toBeUndefined();
 
-    const ranking = aggregateOverallPlayerPerformance(passing, names, 2);
-    expect(ranking).toHaveLength(2);
-    expect(ranking[0]?.components.overall).toBeGreaterThan(0);
-    expect(ranking[0]?.modelVersion).toBe("fr3sh-player-v1");
+    expect(aggregateOverallPlayerPerformance(passing, names, 2)).toEqual([]);
+  });
+
+  describe("position-aware overall performance", () => {
+    const names = new Map([["p1", "Ace"], ["p2", "Bo"], ["p3", "Cy"], ["p4", "Dee"]]);
+    const base = { rating: 8, passes: 40, passAttempts: 50, playerOfTheMatch: false };
+    const forward = player("p1", "private", { ...base, matchPosition: "forward", goals: 1, assists: 1, shots: 2, tackles: 2 });
+    const middle = player("p2", "private", { ...base, matchPosition: "midfielder", goals: 1, assists: 1, tackles: 4 });
+    const defender = player("p3", "private", { ...base, matchPosition: "defender", tackles: 5, cleanSheet: true });
+    const keeper = player("p4", "private", { ...base, matchPosition: "goalkeeper", saves: 8, cleanSheet: true });
+
+    it("normalizes each position so well-rounded non-forwards remain competitive", () => {
+      const ranking = aggregateOverallPlayerPerformance([match("one", [forward, middle, defender, keeper])], names, 1);
+      expect(ranking).toHaveLength(4);
+      expect(Math.max(...ranking.map(p => p.score)) - Math.min(...ranking.map(p => p.score))).toBeLessThan(12);
+      expect(ranking.every(p => p.modelVersion === "fr3sh-player-v2")).toBe(true);
+      expect(ranking.find(p => p.playerId === "p3")!.score).toBeGreaterThan(ranking.find(p => p.playerId === "p1")!.score);
+    });
+
+    it("scores each match in its actual role and exposes all played positions", () => {
+      const asDefender = { ...defender, playerId: "p1" };
+      const first = aggregateOverallPlayerPerformance([match("one", [forward])], names, 1)[0]!;
+      const second = aggregateOverallPlayerPerformance([match("two", [asDefender])], names, 1)[0]!;
+      const mixed = aggregateOverallPlayerPerformance([match("one", [forward]), match("two", [asDefender])], names, 1)[0]!;
+      expect(mixed.components.position).toBe("defender, forward");
+      expect(mixed.components.positionContribution).toBeCloseTo((first.components.positionContribution + second.components.positionContribution) / 2, 0);
+    });
+
+    it("withholds the award for missing required data or match positions without using profile positions", () => {
+      expect(aggregateOverallPlayerPerformance([match("one", [forward, { ...middle, tackles: undefined }])], names, 1)).toEqual([]);
+      expect(aggregateOverallPlayerPerformance([match("one", [{ ...forward, matchPosition: undefined, position: "forward" }])], names, 1)).toEqual([]);
+      expect(aggregateOverallPlayerPerformance([match("one", [{ ...forward, rating: undefined }])], names, 1)).toEqual([]);
+      expect(aggregateOverallPlayerPerformance([match("one", [forward])], names, 2)).toEqual([]);
+    });
+
+    it("does not award full accuracy credit to a one-attempt sample", () => {
+      const tiny = { ...middle, passes: 1, passAttempts: 1 };
+      const larger = { ...middle, passes: 8, passAttempts: 10 };
+      const tinyScore = aggregateOverallPlayerPerformance([match("one", [tiny])], names, 1)[0]!;
+      const largerScore = aggregateOverallPlayerPerformance([match("one", [larger])], names, 1)[0]!;
+      expect(tinyScore.components.positionContribution).toBeLessThan(largerScore.components.positionContribution);
+    });
+
+    it("keeps the overall winner and category lines within one weighted post", () => {
+      const matches = [match("one", [forward, middle, defender, keeper])];
+      const ranking = aggregateOverallPlayerPerformance(matches, names, 1);
+      const leaders = aggregatePlayerStandouts(matches, names, 1);
+      const text = formatPlayerStandouts(leaders, "SESSION", "December 20, 2026", ranking);
+      expect(text).toContain(`Man of the Session: ${ranking[0]!.name}`);
+      expect(weightedTweetLength(text)).toBeLessThanOrEqual(280);
+      expect(formatPlayerStandouts(leaders, "WEEKLY", "December 14–20, 2026", ranking)).toContain("Man of the Week");
+    });
   });
 
   it("withholds incomplete or inconsistent passing and interception categories", () => {

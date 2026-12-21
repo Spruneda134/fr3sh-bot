@@ -1,5 +1,5 @@
 import { MAX_TWEET_WEIGHT, weightedTweetLength } from "../generation/tweet-length.js";
-import type { Match } from "../types/index.js";
+import type { Match, PlayerMatchStats } from "../types/index.js";
 
 export type StandoutCategory =
   | "goals"
@@ -243,7 +243,8 @@ export function formatPlayerStandouts(
   const header = `${period} STANDOUTS\n${dateLabel}\n`;
   let text = header;
   if (ranking?.[0]) {
-    text = `${text}${formatPlayerOfPeriod(ranking, period)}\n`;
+    const candidate = `${text}\n${formatPlayerOfPeriod(ranking, period)}`;
+    if (weightedTweetLength(candidate) <= MAX_TWEET_WEIGHT) text = candidate;
   }
   for (const leader of leaders) {
     const people = leader.names.join(" & ");
@@ -285,113 +286,135 @@ export interface PlayerPerformanceRanking {
   score: number;
   components: PlayerPerformanceComponents;
   statistics: Record<string, number | string | undefined>;
-  modelVersion: "fr3sh-player-v1";
+  modelVersion: "fr3sh-player-v2";
 }
 
 function clamp(value: number, low = 0, high = 100): number {
   return Math.max(low, Math.min(high, value));
 }
 
+function contribution(player: PlayerMatchStats): number | undefined {
+  const count = (value: number | undefined): value is number =>
+    value !== undefined && Number.isSafeInteger(value) && value >= 0;
+  const role = player.matchPosition?.trim().toLowerCase();
+  if (!count(player.passes) || !count(player.passAttempts) || player.passes > player.passAttempts) return undefined;
+  const accuracy = player.passAttempts
+    ? 100 * player.passes / player.passAttempts * Math.min(player.passAttempts / 10, 1) : 0;
+  const volume = (value: number, target: number) => clamp(value / target * 100);
+  if (role === "forward" || role === "striker" || role === "fwd") {
+    if (!count(player.goals) || !count(player.assists) || !count(player.shots)
+      || player.goals > player.shots || !count(player.tackles)) return undefined;
+    return 0.35 * volume(player.goals, 1.5) + 0.25 * volume(player.assists, 1)
+      + 0.15 * (player.shots ? 100 * player.goals / player.shots * Math.min(player.shots / 3, 1) : 0)
+      + 0.10 * volume(player.passes, 40) + 0.10 * accuracy + 0.05 * volume(player.tackles, 4);
+  }
+  if (role === "midfielder" || role === "midfield" || role === "mid") {
+    if (!count(player.goals) || !count(player.assists) || !count(player.tackles)) return undefined;
+    return 0.15 * volume(player.goals, 1) + 0.25 * volume(player.assists, 1)
+      + 0.25 * volume(player.passes, 50) + 0.15 * accuracy + 0.20 * volume(player.tackles, 5);
+  }
+  if (role === "defender" || role === "defence" || role === "defense" || role === "def") {
+    if (!count(player.tackles) || typeof player.cleanSheet !== "boolean") return undefined;
+    return 0.35 * volume(player.tackles, 5) + 0.20 * volume(player.passes, 40)
+      + 0.20 * accuracy + 0.25 * (player.cleanSheet ? 100 : 0);
+  }
+  if (role === "goalkeeper" || role === "keeper" || role === "gk") {
+    if (!count(player.saves) || typeof player.cleanSheet !== "boolean") return undefined;
+    return 0.50 * volume(player.saves, 8) + 0.25 * (player.cleanSheet ? 100 : 0)
+      + 0.15 * volume(player.passes, 40) + 0.10 * accuracy;
+  }
+  return undefined;
+}
+
 /** Deterministic, explainable position-aware overall performance ranking. */
 export function aggregateOverallPlayerPerformance(
   matches: Match[],
   publicNames: Map<string, string>,
-  minimumRatedAppearances: number,
-  minimumDataCoverage = 0.6
+  minimumRatedAppearances: number
 ): PlayerPerformanceRanking[] {
   if (!Number.isSafeInteger(minimumRatedAppearances) || minimumRatedAppearances < 1) {
     throw new Error("Minimum rated appearances must be a positive safe integer.");
   }
   const seenMatches = new Set<string>();
   const seenPlayerMatch = new Set<string>();
-  const players = new Map<string, {
+  type OverallTally = {
     appearances: number; rated: number; ratingTotal: number; goals: number; assists: number;
-    passes: number; passAttempts: number; tackles: number; tackleAttempts: number;
-    interceptions: number; saves: number; penaltySaves: number; cleanSheets: number;
-    motm: number; ratedValues: number[]; positions: Map<string, number>; knownFields: number; allFields: number;
-  }>();
+    passes: number; passAttempts: number; tackles: number; saves: number; penaltySaves: number; cleanSheets: number;
+    motm: number; ratedValues: number[]; positions: Map<string, number>;
+    contributions: number[]; complete: boolean; known: Set<string>;
+  };
+  const players = new Map<string, OverallTally>();
 
   for (const match of matches) {
     if (!match.completed || match.competitionType === "friendly" || seenMatches.has(match.id)) continue;
+    if (match.playerStats.length === 0) return [];
     seenMatches.add(match.id);
     const seenPlayers = new Set<string>();
     for (const player of match.playerStats) {
       const key = `${match.id}:${player.playerId}`;
-      if (seenPlayers.has(player.playerId) || seenPlayerMatch.has(key) || player.secondsPlayed === 0) continue;
+      if (seenPlayers.has(player.playerId) || seenPlayerMatch.has(key)) {
+        const duplicate = players.get(player.playerId);
+        if (duplicate) duplicate.complete = false;
+        continue;
+      }
+      if (player.secondsPlayed === 0) continue;
       seenPlayers.add(player.playerId);
       seenPlayerMatch.add(key);
-      const record = players.get(player.playerId) ?? ({
+      const record: OverallTally = players.get(player.playerId) ?? {
         appearances: 0, rated: 0, ratingTotal: 0, goals: 0, assists: 0, passes: 0,
-        passAttempts: 0, tackles: 0, tackleAttempts: 0, interceptions: 0, saves: 0,
+        passAttempts: 0, tackles: 0, saves: 0,
         penaltySaves: 0, cleanSheets: 0, motm: 0, ratedValues: [], positions: new Map(),
-        knownFields: 0, allFields: 10
-      } as {
-        appearances:number;rated:number;ratingTotal:number;goals:number;assists:number;
-        passes:number;passAttempts:number;tackles:number;tackleAttempts:number;
-        interceptions:number;saves:number;penaltySaves:number;cleanSheets:number;
-        motm:number;ratedValues:number[];positions:Map<string,number>;knownFields:number;allFields:number
-      });
+        contributions: [], complete: true,
+        known: new Set(["goals", "assists", "passes", "passAttempts", "tackles", "saves", "penaltySaves", "cleanSheet", "playerOfTheMatch"])
+      };
       record.appearances++;
-      if (player.secondsPlayed !== undefined && (!Number.isSafeInteger(player.secondsPlayed) || player.secondsPlayed < 0)) continue;
-      if (typeof player.position === "string" && player.position.trim()) {
-        record.positions.set(player.position, (record.positions.get(player.position) ?? 0) + 1);
+      if (player.secondsPlayed != null && (!Number.isSafeInteger(player.secondsPlayed) || player.secondsPlayed < 0)) {
+        record.complete = false;
+        players.set(player.playerId, record);
+        continue;
+      }
+      if (typeof player.matchPosition === "string" && player.matchPosition.trim()) {
+        record.positions.set(player.matchPosition, (record.positions.get(player.matchPosition) ?? 0) + 1);
+      }
+      const positionScore = contribution(player);
+      if (positionScore === undefined || typeof player.playerOfTheMatch !== "boolean"
+        || typeof player.rating !== "number" || !Number.isFinite(player.rating) || player.rating < 0 || player.rating > 10) {
+        record.complete = false;
+      } else record.contributions.push(positionScore);
+      for (const field of record.known) {
+        const value = player[field as keyof PlayerMatchStats];
+        if (typeof value !== "boolean" && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) {
+          record.known.delete(field);
+        }
       }
       if (typeof player.rating === "number" && Number.isFinite(player.rating) && player.rating >= 0 && player.rating <= 10) {
-        record.rated++; record.ratingTotal += player.rating; record.ratedValues.push(player.rating); record.knownFields++;
+        record.rated++; record.ratingTotal += player.rating; record.ratedValues.push(player.rating);
       }
-      if (typeof player.goals === "number" && Number.isSafeInteger(player.goals) && player.goals >= 0) { record.goals += player.goals; record.knownFields++; }
-      if (typeof player.assists === "number" && Number.isSafeInteger(player.assists) && player.assists >= 0) { record.assists += player.assists; record.knownFields++; }
-      if (typeof player.passes === "number" && Number.isSafeInteger(player.passes) && player.passes >= 0) { record.passes += player.passes; record.knownFields++; }
-      if (typeof player.passAttempts === "number" && Number.isSafeInteger(player.passAttempts) && player.passAttempts >= 0) { record.passAttempts += player.passAttempts; record.knownFields++; }
-      if (typeof player.tackles === "number" && Number.isSafeInteger(player.tackles) && player.tackles >= 0) { record.tackles += player.tackles; record.knownFields++; }
-      if (typeof player.tackleAttempts === "number" && Number.isSafeInteger(player.tackleAttempts) && player.tackleAttempts >= 0) { record.tackleAttempts += player.tackleAttempts; record.knownFields++; }
-      if (typeof player.interceptions === "number" && Number.isSafeInteger(player.interceptions) && player.interceptions >= 0) { record.interceptions += player.interceptions; record.knownFields++; }
-      if (typeof player.saves === "number" && Number.isSafeInteger(player.saves) && player.saves >= 0) { record.saves += player.saves; record.knownFields++; }
-      if (typeof player.penaltySaves === "number" && Number.isSafeInteger(player.penaltySaves) && player.penaltySaves >= 0) { record.penaltySaves += player.penaltySaves; record.knownFields++; }
+      if (typeof player.goals === "number" && Number.isSafeInteger(player.goals) && player.goals >= 0) record.goals += player.goals;
+      if (typeof player.assists === "number" && Number.isSafeInteger(player.assists) && player.assists >= 0) record.assists += player.assists;
+      if (typeof player.passes === "number" && Number.isSafeInteger(player.passes) && player.passes >= 0) record.passes += player.passes;
+      if (typeof player.passAttempts === "number" && Number.isSafeInteger(player.passAttempts) && player.passAttempts >= 0) record.passAttempts += player.passAttempts;
+      if (typeof player.tackles === "number" && Number.isSafeInteger(player.tackles) && player.tackles >= 0) record.tackles += player.tackles;
+      if (typeof player.saves === "number" && Number.isSafeInteger(player.saves) && player.saves >= 0) record.saves += player.saves;
+      if (typeof player.penaltySaves === "number" && Number.isSafeInteger(player.penaltySaves) && player.penaltySaves >= 0) record.penaltySaves += player.penaltySaves;
       if (typeof player.cleanSheet === "boolean") {
-        record.cleanSheets += player.cleanSheet ? 1 : 0; record.knownFields++;
+        record.cleanSheets += player.cleanSheet ? 1 : 0;
       }
       if (typeof player.playerOfTheMatch === "boolean") {
-        record.motm += player.playerOfTheMatch ? 1 : 0; record.knownFields++;
+        record.motm += player.playerOfTheMatch ? 1 : 0;
       }
       players.set(player.playerId, record);
     }
   }
 
-  const eligible = [...players.entries()].filter(([, p]) =>
-    p.rated >= minimumRatedAppearances
-    && p.rated / p.appearances >= minimumDataCoverage
-  );
-  const maxAppearances = Math.max(1, ...eligible.map(([, p]) => p.appearances));
+  const eligible = [...players.entries()].filter(([, p]) => p.rated >= minimumRatedAppearances);
+  if ([...players.entries()].some(([id, p]) => p.appearances >= minimumRatedAppearances
+    && (!p.complete || p.rated !== p.appearances || !publicNames.get(id)))) return [];
+  const maxAppearances = Math.max(1, seenMatches.size);
   const ranked = eligible.map(([playerId, p]) => {
     const averageRating = p.rated ? p.ratingTotal / p.rated : 0;
-    const position = [...p.positions.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
-    const normalizedPosition = (position ?? "").toLowerCase();
-    let positionContribution = 0;
-    if (normalizedPosition.includes("forward") || normalizedPosition.includes("striker") || normalizedPosition === "fwd") {
-      positionContribution = clamp((p.goals / p.appearances) * 25 + (p.assists / p.appearances) * 20
-        + (p.passes / Math.max(1, p.appearances)) * 0.08 + (p.passAttempts ? p.passes / p.passAttempts * 20 : 0)
-        + (p.tackles + p.interceptions) / Math.max(1, p.appearances) * 2);
-    } else if (normalizedPosition.includes("mid")) {
-      positionContribution = clamp((p.assists / p.appearances) * 25 + (p.goals / p.appearances) * 18
-        + (p.passes / Math.max(1, p.appearances)) * 0.1 + (p.passAttempts ? p.passes / p.passAttempts * 15 : 0)
-        + (p.tackles + p.interceptions) / Math.max(1, p.appearances) * 3);
-    } else if (normalizedPosition.includes("def") || normalizedPosition.includes("back")) {
-      positionContribution = clamp((p.tackles / Math.max(1, p.appearances)) * 12
-        + (p.interceptions / Math.max(1, p.appearances)) * 12
-        + (p.passAttempts ? p.passes / p.passAttempts * 25 : 0)
-        + (p.passes / Math.max(1, p.appearances)) * 0.08
-        + (p.cleanSheets / Math.max(1, p.appearances)) * 20);
-    } else if (normalizedPosition.includes("goal") || normalizedPosition.includes("keeper") || normalizedPosition === "gk") {
-      positionContribution = clamp((p.saves / Math.max(1, p.appearances)) * 8
-        + (p.penaltySaves * 18) + (p.cleanSheets / Math.max(1, p.appearances)) * 25
-        + (p.passAttempts ? p.passes / p.passAttempts * 20 : 0)
-        + (p.passes / Math.max(1, p.appearances)) * 0.05);
-    } else {
-      positionContribution = clamp((p.goals + p.assists) / Math.max(1, p.appearances) * 12
-        + (p.tackles + p.interceptions) / Math.max(1, p.appearances) * 4
-        + (p.passes / Math.max(1, p.appearances)) * 0.05);
-    }
+    const position = [...p.positions.keys()].sort().join(", ") || undefined;
+    const positionContribution = p.contributions.reduce((sum, value) => sum + value, 0) / p.appearances;
     const mean = averageRating;
     const variance = p.ratedValues.length
       ? p.ratedValues.reduce((sum, value) => sum + (value - mean) ** 2, 0) / p.ratedValues.length
@@ -401,7 +424,7 @@ export function aggregateOverallPlayerPerformance(
     const consistencyParticipation = clamp(consistency * 0.7 + participation * 0.3);
     const motmComponent = clamp(p.motm / Math.max(1, p.appearances) * 100);
     const ratingComponent = clamp((averageRating / 10) * 100);
-    const dataCoverage = clamp(p.knownFields / (p.appearances * 10) * 100);
+    const dataCoverage = 100;
     const overall = ratingComponent * 0.4 + positionContribution * 0.35
       + consistencyParticipation * 0.15 + motmComponent * 0.10;
     return {
@@ -417,17 +440,22 @@ export function aggregateOverallPlayerPerformance(
         position
       },
       statistics: {
-        goals: p.goals, assists: p.assists, passes: p.passes, passAttempts: p.passAttempts,
-        tackles: p.tackles, interceptions: p.interceptions, saves: p.saves,
-        penaltySaves: p.penaltySaves, cleanSheets: p.cleanSheets, motm: p.motm,
+        goals: p.known.has("goals") ? p.goals : undefined, assists: p.known.has("assists") ? p.assists : undefined,
+        passes: p.known.has("passes") ? p.passes : undefined, passAttempts: p.known.has("passAttempts") ? p.passAttempts : undefined,
+        passingAccuracy: p.known.has("passes") && p.known.has("passAttempts") && p.passAttempts > 0
+          ? Math.round(p.passes / p.passAttempts * 1000) / 10 : undefined,
+        tackles: p.known.has("tackles") ? p.tackles : undefined, saves: p.known.has("saves") ? p.saves : undefined,
+        penaltySaves: p.known.has("penaltySaves") ? p.penaltySaves : undefined,
+        cleanSheets: p.known.has("cleanSheet") ? p.cleanSheets : undefined, motm: p.motm,
         averageRating: Math.round(averageRating * 10) / 10
       },
-      modelVersion: "fr3sh-player-v1" as const,
+      modelVersion: "fr3sh-player-v2" as const,
       rank: 0
     };
   }).filter(player => player.name);
 
-  ranked.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.playerId.localeCompare(b.playerId));
+  const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  ranked.sort((a, b) => b.score - a.score || compareText(a.name, b.name) || compareText(a.playerId, b.playerId));
   ranked.forEach((player, index) => { player.rank = index + 1; });
   return ranked;
 }
@@ -438,6 +466,6 @@ export function formatPlayerOfPeriod(
 ): string {
   const winner = ranking[0];
   if (!winner) return "";
-  return `🏅 Player of the ${period === "SESSION" ? "Session" : "Week"}: ${winner.name}`;
+  return `🏅 Man of the ${period === "SESSION" ? "Session" : "Week"}: ${winner.name}`;
 }
 

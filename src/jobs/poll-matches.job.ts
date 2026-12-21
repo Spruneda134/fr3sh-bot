@@ -3,7 +3,7 @@ import type { BotRepository, CoverageGap, EaMemberState, EventWithText, Persiste
 import { performanceConfigFromEnv } from "../config/performance.js";
 import { applyAnnouncementPolicy } from "../events/announcement-policy.js";
 import { attributeClubChanges, sessionEndingDivisionObservation, summarizeSession } from "../services/session-recap.js";
-import { aggregatePlayerStandouts, formatPlayerStandouts } from "../services/player-standouts.js";
+import { aggregateOverallPlayerPerformance, aggregatePlayerStandouts, formatPlayerStandouts } from "../services/player-standouts.js";
 import { formatRecapDateRange } from "../services/recap-dates.js";
 import { BaselineRequiredError } from "../database/repository.js";
 import type { Env } from "../config/env.js";
@@ -36,6 +36,7 @@ export interface PollOutcome {
   backoffUntil?: string;
   /** Set when the club snapshot step failed; match processing is unaffected. */
   snapshotError?: string;
+  memberSyncFailed?: boolean;
   memberWarnings?: string[];
   publicWarnings?: string[];
 }
@@ -68,7 +69,7 @@ const EMPTY: PollOutcome = { retrieved: 0, newMatches: 0, events: 0, queued: 0 }
 export class PollMatchesJob {
   private running = false;
   private readonly idleWaiters: Array<() => void> = [];
-  private manualPolling = false;
+  private pollBoostAt?: string;
   private startupReconciliation = true;
   private lastDetectedMatchAt?: string;
   private mode: PersistedState["mode"] = "INACTIVE";
@@ -92,10 +93,16 @@ export class PollMatchesJob {
     await new Promise<void>(resolve => this.idleWaiters.push(resolve));
   }
 
-  setManualPolling(active: boolean, lastDetectedMatchAt?: string, now = new Date()): void {
-    this.manualPolling = active;
+  setPollingState(lastDetectedMatchAt?: string, pollBoostAt?: string, now = new Date()): void {
+    this.pollBoostAt = pollBoostAt;
     this.lastDetectedMatchAt = lastDetectedMatchAt;
-    this.mode = active ? "ACTIVE" : determineMode(now, this.pollingConfig(lastDetectedMatchAt));
+    this.mode = determineMode(now, this.pollingConfig(this.latestActivity()));
+  }
+
+  private latestActivity(): string | undefined {
+    return [this.lastDetectedMatchAt, this.pollBoostAt]
+      .filter((value): value is string => Boolean(value) && Number.isFinite(Date.parse(value!)))
+      .sort().at(-1);
   }
 
   private release(): void {
@@ -103,7 +110,7 @@ export class PollMatchesJob {
     for (const resolve of this.idleWaiters.splice(0)) resolve();
   }
 
-  async run(now = new Date()): Promise<PollOutcome> {
+  async run(now = new Date(), options: { preserveSessionId?: string } = {}): Promise<PollOutcome> {
     if (this.running) return { ...EMPTY, busy: true };
     this.running = true;
     this.divisionAttempted = false;
@@ -124,8 +131,8 @@ export class PollMatchesJob {
       for (const transition of expiredTransitions) this.options.logger?.info({ ...transition },
         transition.state === "expired" ? "Division transition verification timed out" : "Division transition withheld");
       this.lastDetectedMatchAt = state.lastDetectedMatchAt;
-      this.manualPolling = Boolean(state.session?.active && state.session.manualActive);
-      this.mode = this.manualPolling ? "ACTIVE" : state.mode;
+      this.pollBoostAt = state.pollBoostAt;
+      this.mode = determineMode(now, this.pollingConfig(this.latestActivity()));
       if (state.backoffUntil && new Date(state.backoffUntil).getTime() > now.getTime()) {
         return { ...EMPTY, backoffUntil: state.backoffUntil };
       }
@@ -214,18 +221,19 @@ export class PollMatchesJob {
 
       for (const match of pending) {
         const age = now.getTime() - new Date(match.completedAt).getTime();
-        if (age >= 0 && (age <= this.env.ACTIVE_SESSION_TIMEOUT_MINUTES * 60_000
-          || Boolean(session?.active && session.manualActive && session.sessionBoundaryAt
-            && Date.parse(match.completedAt) >= Date.parse(session.sessionBoundaryAt)))) {
+        const pinned = Boolean(session?.active && session.id === options.preserveSessionId);
+        const afterSessionStart = !session?.active || Date.parse(match.completedAt) >= Date.parse(session.startAt);
+        const preserve = pinned && afterSessionStart;
+        if (afterSessionStart && age >= 0 && (age <= this.env.ACTIVE_SESSION_TIMEOUT_MINUTES * 60_000 || preserve)) {
           // A session that already timed out (e.g. after an outage) is closed and recapped before a new one starts.
-          const closed = sessions.expire(session, now);
+          const closed = session?.id === options.preserveSessionId ? session : sessions.expire(session, now);
           if (closed && closed !== session) {
             session = closed;
             await this.repository.saveSession(session);
             queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division, memberState, names, publicWarnings, sync.gaps, now);
           }
           // Friendlies still show the account is being played, but only count toward session statistics when posted.
-          if (match.competitionType !== "friendly" || this.env.POST_FRIENDLY_MATCHES) session = sessions.update(session, match, now);
+          if (match.competitionType !== "friendly" || this.env.POST_FRIENDLY_MATCHES) session = sessions.update(session, match, now, preserve);
           if (session) session = { ...session, coverageIncomplete: intersectsGap(session.startAt, session.endAt ?? now.toISOString(), sync.gaps) };
           lastDetected = now.toISOString();
         }
@@ -363,22 +371,23 @@ export class PollMatchesJob {
         }
       }
 
-      const expired = sessions.expire(session, now);
+      const expired = session?.id === options.preserveSessionId ? session : sessions.expire(session, now);
       if (expired && expired !== session) {
         session = expired;
         await this.repository.saveSession(session);
       }
       queuedCount += await this.queueSessionRecap(session, performance, achievements, generator, division, memberState, names, publicWarnings, sync.gaps, now);
       if (session?.active) lastDetected ??= now.toISOString();
-      const mode = session?.active && session.manualActive ? "ACTIVE" : determineMode(now, this.pollingConfig(lastDetected));
+      this.lastDetectedMatchAt = lastDetected;
+      const mode = determineMode(now, this.pollingConfig(this.latestActivity()));
       await this.repository.saveState({ mode, lastDetectedMatchAt: lastDetected, backoffUntil: null, consecutiveFailures: 0 });
       this.mode = mode;
-      this.manualPolling = Boolean(session?.active && session.manualActive);
       this.lastDetectedMatchAt = lastDetected;
       await this.repository.recordRun({ outcome: "success", retrieved: retrieved.length, newMatches: inserted.length, events: eventCount, queued: queuedCount });
       return {
         retrieved: retrieved.length, newMatches: inserted.length, events: eventCount, queued: queuedCount,
         ...(snapshotError ? { snapshotError } : {}),
+        ...(memberResult.failed ? { memberSyncFailed: true } : {}),
         ...(memberResult.warnings.length ? { memberWarnings: memberResult.warnings } : {}),
         ...(publicWarnings.length ? { publicWarnings } : {})
       };
@@ -475,6 +484,8 @@ export class PollMatchesJob {
     const remaining = this.env.MAX_TWEET_AGE_MINUTES - Math.max(0, now.getTime() - latestMatchAt) / 60_000;
     if (remaining <= 0) return 0;
     const recap = summarizeSession(sessionMatches);
+    const ranking = aggregateOverallPlayerPerformance(sessionMatches, names, performance.recap.minRatedAppearances);
+    const leaders = aggregatePlayerStandouts(sessionMatches, names, performance.recap.minRatedAppearances);
     const timestamps = sessionMatches.map(match => Date.parse(match.completedAt)).sort((a, b) => a - b);
     const sessionStartAt = new Date(timestamps[0]!).toISOString();
     const sessionEndAt = new Date(timestamps[timestamps.length - 1]!).toISOString();
@@ -515,6 +526,9 @@ export class PollMatchesJob {
         clubChanges,
         sessionStartAt,
         sessionEndAt,
+        performanceModel: "fr3sh-player-v2",
+        performance: ranking,
+        standings: leaders,
         recapDateLabel,
         ...(validObservationBoundaryAt ? { sessionObservationAt: validObservationBoundaryAt } : {}),
         ...(endingDivisionObservation ? { endingDivisionObservation } : {})
@@ -532,7 +546,6 @@ export class PollMatchesJob {
     }
     const pair: Array<{ event: EventWithText; text: string }> = [{ event, text }];
     if (this.env.POST_SESSION_STANDOUTS) {
-      const leaders = aggregatePlayerStandouts(sessionMatches, names, performance.recap.minRatedAppearances);
       if (leaders.length > 0) {
         const standoutEvent: EventWithText = {
           id: `session-standouts:${session.id}`,
@@ -545,10 +558,11 @@ export class PollMatchesJob {
             sessionEndAt,
             postFriendlyMatches: this.env.POST_FRIENDLY_MATCHES,
             minimumRatedAppearances: performance.recap.minRatedAppearances,
+            performanceModel: "fr3sh-player-v2",
             leaders
           }
         };
-        const standoutText = formatPlayerStandouts(leaders, "SESSION", recapDateLabel);
+        const standoutText = formatPlayerStandouts(leaders, "SESSION", recapDateLabel, ranking);
         if (validateTweet(standoutText)) pair.push({ event: standoutEvent, text: standoutText });
         else publicWarnings.push("Session standouts could not fit a complete category within the post limit.");
       }
@@ -875,6 +889,6 @@ export class PollMatchesJob {
   }
 
   getInterval(now = new Date()) {
-    return this.manualPolling ? this.env.ACTIVE_POLL_INTERVAL_MINUTES : getPollingInterval(now, this.pollingConfig(this.lastDetectedMatchAt));
+    return getPollingInterval(now, this.pollingConfig(this.latestActivity()));
   }
 }

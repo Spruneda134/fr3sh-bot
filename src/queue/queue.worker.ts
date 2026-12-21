@@ -4,6 +4,7 @@ import type { TwitterPublisher } from "../twitter/publisher.js";
 import { publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
 import {
   aggregatePlayerStandouts,
+  aggregateOverallPlayerPerformance,
   formatPlayerStandouts,
   validateStandoutLeader,
   type PlayerStandoutLeader,
@@ -309,10 +310,15 @@ export class QueueWorker {
       return "standout passing threshold is invalid";
     }
     const computed = aggregatePlayerStandouts(eligible, names, minimum, { minimumPassAttempts });
+    if (event.data.performanceModel !== undefined && event.data.performanceModel !== "fr3sh-player-v2") {
+      return "standout performance model requires review";
+    }
+    const ranking = event.data.performanceModel === "fr3sh-player-v2"
+      ? aggregateOverallPlayerPerformance(eligible, names, minimum) : undefined;
     const dateLabel = formatRecapDateRange(startAt, new Date(weekly ? end - 1 : end).toISOString(),
       this.options.timezone ?? "America/Chicago");
     if (!sameStandoutLeaders(leaders, computed)
-      || formatPlayerStandouts(computed, weekly ? "WEEKLY" : "SESSION", dateLabel) !== text) {
+      || formatPlayerStandouts(computed, weekly ? "WEEKLY" : "SESSION", dateLabel, ranking) !== text) {
       return "standout copy is not reproducible from archived match evidence";
     }
     return undefined;

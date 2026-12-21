@@ -98,7 +98,7 @@ export async function main(options: {
       });
     }
   });
-  const sessionCommands = new SessionCommandsJob(operationalRepository, pollJob, workerId, env, logger);
+  const sessionCommands = new SessionCommandsJob(operationalRepository, pollJob, workerId, logger);
   const weeklyRecapJob = new WeeklyRecapJob(repository, env, new AiGenerator(
     env.OPENAI_API_KEY, env.OPENAI_MODEL, env.AI_GENERATION_ENABLED, undefined, 3,
     {

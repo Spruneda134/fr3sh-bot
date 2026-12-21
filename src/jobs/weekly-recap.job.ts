@@ -3,7 +3,7 @@ import type { Env } from "../config/env.js";
 import { AiGenerator } from "../generation/ai.generator.js";
 import { buildGenerationContext } from "../generation/context.js";
 import { summarizeSession } from "../services/session-recap.js";
-import { aggregatePlayerStandouts, formatPlayerStandouts } from "../services/player-standouts.js";
+import { aggregateOverallPlayerPerformance, aggregatePlayerStandouts, formatPlayerStandouts } from "../services/player-standouts.js";
 import {
   intervalsOverlapHalfOpen,
   weeklyReportWindowForNow,
@@ -182,6 +182,11 @@ export class WeeklyRecapJob {
       const text = (await this.generator.generateDetailed(event, context)).text;
       const memberState = await this.repository.getEaMemberState();
       const names = publicPlayerNames(memberState, characterOverrides(this.env.CHARACTER_NAME_OVERRIDES));
+      const ranking = aggregateOverallPlayerPerformance(eligible, names, this.env.WEEKLY_MIN_RATED_APPEARANCES);
+      const leaders = aggregatePlayerStandouts(eligible, names, this.env.WEEKLY_MIN_RATED_APPEARANCES, { minimumPassAttempts: 50 });
+      event.data.performanceModel = "fr3sh-player-v2";
+      event.data.performance = ranking;
+      event.data.standings = leaders;
       const copyProblem = publicCopyProblem(text, memberState, names);
       if (copyProblem || !validateTweet(text)) {
         const reason = copyProblem ?? "generated weekly recap exceeds the supported tweet length";
@@ -192,7 +197,6 @@ export class WeeklyRecapJob {
       const events: Array<{ event: EventWithText; text: string }> = [{ event, text }];
       if (this.env.POST_WEEKLY_STANDOUTS) {
         const minimumPassAttempts = 50;
-        const leaders = aggregatePlayerStandouts(eligible, names, this.env.WEEKLY_MIN_RATED_APPEARANCES, { minimumPassAttempts });
         if (leaders.length > 0) {
           const standout: EventWithText = {
             id: `weekly-standouts:${window.weekKey}`,
@@ -206,10 +210,11 @@ export class WeeklyRecapJob {
               intervalEndAt: window.endAt,
               minimumRatedAppearances: this.env.WEEKLY_MIN_RATED_APPEARANCES,
               minimumPassAttempts,
+              performanceModel: "fr3sh-player-v2",
               leaders
             }
           };
-          const standoutText = formatPlayerStandouts(leaders, "WEEKLY", recapDateLabel);
+          const standoutText = formatPlayerStandouts(leaders, "WEEKLY", recapDateLabel, ranking);
           if (validateTweet(standoutText)) events.push({ event: standout, text: standoutText });
           else this.logger?.warn({ weekKey: window.weekKey }, "Weekly standouts could not fit a complete category within the post limit");
         }
