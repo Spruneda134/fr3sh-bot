@@ -21,10 +21,10 @@ For the first rollout from commit `14f18aa204ba2b2b64ac9115bc7e5678aa02e47a`, st
    ```
 
 2. Stop the existing worker gracefully and confirm it releases its lock, or use a rolling deployment with the handover settings above. Preserve the existing database and token-encryption key.
-3. Review and apply `supabase/migrations/20261220000000_observability_v130.sql` to the intended Supabase project using the approved migration process. Apply earlier migrations first. Do not apply production migrations without an approved change window and backup.
+3. Before starting the worker, review and apply the pending migrations through [`20261227000000_v152_worker_state_permissions.sql`](../supabase/migrations/20261227000000_v152_worker_state_permissions.sql) in order using the approved migration process. Confirm the existing `bot_get_state(jsonb)` function owner can read the referenced tables and bypass their RLS, as expected for the protected RPC owner; replacing the function does not change its owner. Do not grant the service role direct access to the protected session tables. Apply production migrations only with an approved change window and backup.
 4. Set the required production variables from [configuration](configuration.md) in the host's secret manager. Do not place secrets in source control or build arguments.
 5. Deploy the build artifact and run `npm start` under a process supervisor configured for automatic restart and graceful `SIGTERM`.
-6. Confirm the single worker starts, obtains the database lock, and reports health:
+6. Confirm the single worker starts, obtains the database lock, completes initialization without permission errors, and reports health:
 
    ```powershell
    npm run bot:health
