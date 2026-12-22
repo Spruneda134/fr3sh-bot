@@ -144,7 +144,10 @@ function overlaySvg(input: RecapGraphicInput, dateLabel: string, fonts: Awaited<
     value(input.goalDifference > 0 ? `+${input.goalDifference}` : String(input.goalDifference),
       layout.totals.centers[1], layout.totals.valueBaseline, 88, colors.cream, 500),
     caption("MATCHES PLAYED", layout.totals.centers[0], layout.totals.labelBaseline),
-    caption("GOAL DIFFERENCE", layout.totals.centers[1], layout.totals.labelBaseline)
+    caption("GOAL DIFFERENCE", layout.totals.centers[1], layout.totals.labelBaseline),
+    ...("period" in input && input.coverageIncomplete
+      ? [text("INCOMPLETE COVERAGE - ARCHIVED MATCHES ONLY", width / 2, 1435, 39,
+        fonts.regular, colors.cream, stroke.label)] : [])
   ];
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${elements.join("")}</svg>`;
 }

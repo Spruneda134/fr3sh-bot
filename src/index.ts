@@ -10,6 +10,7 @@ import { RepositoryError } from "./database/repository.js";
 import { PollMatchesJob } from "./jobs/poll-matches.job.js";
 import { SessionCommandsJob } from "./jobs/session-commands.job.js";
 import { WeeklyRecapJob } from "./jobs/weekly-recap.job.js";
+import { WeeklyApprovalJob } from "./jobs/weekly-approval.job.js";
 import { TwitterPublisher } from "./twitter/publisher.js";
 import { QueueWorker, startOfDayInTimezone } from "./queue/queue.worker.js";
 import { createSupabaseClient } from "./database/client.js";
@@ -115,6 +116,7 @@ export async function main(options: {
       }
     }
   ), logger);
+  const weeklyApprovals = new WeeklyApprovalJob(operationalRepository, weeklyRecapJob, env, workerId);
   const publisher = new TwitterPublisher(oauthTokens, {
     clientId: env.X_CLIENT_ID,
     clientSecret: env.X_CLIENT_SECRET,
@@ -130,6 +132,7 @@ export async function main(options: {
     clubName: env.CLUB_NAME,
     timestampPolicy: { eaSemantics: env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: env.LEGACY_MATCH_SOURCE },
     weeklyMinRatedAppearances: env.WEEKLY_MIN_RATED_APPEARANCES,
+    weeklyReconciliationIntervalHours: env.RECONCILIATION_INTERVAL_HOURS,
     characterNameOverrides: characterOverrides(env.CHARACTER_NAME_OVERRIDES),
     workerId,
     logger,
@@ -192,6 +195,7 @@ export async function main(options: {
   let notificationTimer: NodeJS.Timeout | undefined;
   let runtimeTimer: NodeJS.Timeout | undefined;
   let sessionCommandBusy = false;
+  let weeklyApprovalBusy = false;
   let pollScheduleGeneration = 0;
   let pollSchedulerStarted = false;
   const heartbeat: { timer?: NodeJS.Timeout } = {};
@@ -246,7 +250,7 @@ export async function main(options: {
     const generation = pollScheduleGeneration;
     pollTimer = setTimeout(scheduled(async () => {
       if (stopping) return;
-      if (sessionCommandBusy) {
+      if (sessionCommandBusy || weeklyApprovalBusy) {
         if (generation === pollScheduleGeneration) schedulePoll();
         return;
       }
@@ -395,6 +399,7 @@ export async function main(options: {
           queueOptions.graphicsFallbackToText = env.GRAPHICS_FALLBACK_TO_TEXT;
           queueOptions.timezone = env.TIMEZONE;
           queueOptions.weeklyMinRatedAppearances = env.WEEKLY_MIN_RATED_APPEARANCES;
+          queueOptions.weeklyReconciliationIntervalHours = env.RECONCILIATION_INTERVAL_HOURS;
           if (env.GRAPHICS_ENABLED) {
             if (!queueOptions.graphics) {
               queueOptions.graphics = new MatchGraphicAttachmentService({
@@ -454,6 +459,7 @@ export async function main(options: {
       if (stopping) return;
       await track(refreshRuntimeConfig());
       await track(processSessionCommands());
+      await track(processWeeklyApprovals());
       scheduleRuntimeConfig();
     }), 60_000);
   };
@@ -470,6 +476,18 @@ export async function main(options: {
       logger.error({ err: error }, "Session command processing failed; unfinished commands will be retried");
     } finally {
       sessionCommandBusy = false;
+    }
+  };
+  const processWeeklyApprovals = async () => {
+    if (stopping || weeklyApprovalBusy || !loopProgress.lockOwned) return;
+    weeklyApprovalBusy = true;
+    try {
+      await pollJob.waitForIdle();
+      if (!stopping && loopProgress.lockOwned) await weeklyApprovals.run();
+    } catch (error) {
+      logger.error({ err: error }, "Weekly approval processing failed; unfinished work will be retried");
+    } finally {
+      weeklyApprovalBusy = false;
     }
   };
 
@@ -696,6 +714,7 @@ export async function main(options: {
     } catch (error) {
       logger.error({ err: error }, "Initial weekly recap check failed");
     }
+    if (!stopping) await track(processWeeklyApprovals());
     pollSchedulerStarted = true;
     schedulePoll();
     scheduleQueue();

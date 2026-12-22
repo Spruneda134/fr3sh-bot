@@ -29,6 +29,8 @@ import {
   type StatePatch,
   type StoredSnapshot,
   type SyncState,
+  type WeeklyApprovalCommand,
+  type WeeklyApprovalReview,
   type WeeklyReportRun
 } from "./repository.js";
 import type { ApiMetricBucket, NotificationOutboxItem, OperationalIncident, WorkerHealthRecord } from "../observability/types.js";
@@ -86,6 +88,65 @@ export class SupabaseRepository implements BotRepository {
     await this.call("bot_ack_runtime_configuration", {
       revision: input.revision, worker_id: input.workerId, status: input.status, detail: input.detail
     });
+  }
+
+  async getWeeklyPreviewRequests(workerId: string): Promise<Array<{ id: string; weekKey: string }>> {
+    return this.call("bot_get_weekly_preview_requests", { worker_id: workerId });
+  }
+
+  async getWeeklyApprovalEvidence(workerId: string, weekKey: string, policy: MatchTimestampPolicy): Promise<string> {
+    const data = await this.call<Json>("bot_get_weekly_preview_evidence", {
+      worker_id: workerId, week_key: weekKey, timestamp_policy: policy
+    });
+    if (typeof data.evidence !== "string" || !data.evidence) {
+      throw new RepositoryError("Weekly approval evidence is unavailable.", "bot_get_weekly_preview_evidence");
+    }
+    return data.evidence;
+  }
+
+  async finishWeeklyPreview(input: {
+    workerId: string; previewId: string; status: "ready" | "rejected";
+    evidence?: string; review?: WeeklyApprovalReview; detail?: string;
+  }): Promise<void> {
+    await this.call("bot_finish_weekly_preview", {
+      worker_id: input.workerId, preview_id: input.previewId, status: input.status,
+      evidence: input.evidence, review: input.review, detail: input.detail
+    });
+  }
+
+  async getWeeklyApprovalCommands(workerId: string): Promise<WeeklyApprovalCommand[]> {
+    return this.call("bot_get_weekly_report_approval_commands", { worker_id: workerId });
+  }
+
+  async acknowledgeWeeklyApproval(input: {
+    workerId: string; commandId: string; status: "processing" | "failed" | "rejected"; detail?: string;
+  }): Promise<void> {
+    await this.call("bot_ack_weekly_report_approval", {
+      worker_id: input.workerId, command_id: input.commandId, status: input.status, detail: input.detail
+    });
+  }
+
+  async enqueueApprovedWeeklyReport(input: {
+    workerId: string; commandId: string; evidence: string; review: WeeklyApprovalReview;
+    events: Array<{ event: EventWithText; text: string }>; report: WeeklyReportRun; ttlMinutes: number;
+  }): Promise<void> {
+    const result = await this.call<Json>("bot_enqueue_approved_weekly_report", {
+      worker_id: input.workerId, command_id: input.commandId, evidence: input.evidence, review: input.review,
+      events: input.events.map(({ event, text }) => ({ ...event, text })),
+      weekly_report: input.report, ttl_minutes: input.ttlMinutes
+    });
+    if (result.queued !== 2) throw new RepositoryError("The approved weekly pair was not queued.", "bot_enqueue_approved_weekly_report");
+  }
+
+  async validateWeeklyApprovalPublication(workerId: string, weekKey: string, eventId: string,
+    reconciliationHours: number, policy: MatchTimestampPolicy) {
+    const data = await this.call<Json>("bot_validate_weekly_approval_publication", {
+      worker_id: workerId, week_key: weekKey, event_id: eventId, reconciliation_hours: reconciliationHours, timestamp_policy: policy
+    });
+    if (typeof data.valid !== "boolean" || (data.reason !== undefined && typeof data.reason !== "string")) {
+      throw new RepositoryError("Weekly approval publication check returned an invalid response.", "bot_validate_weekly_approval_publication");
+    }
+    return { valid: data.valid, reason: data.reason };
   }
 
   async getGamingSessionCommands() {

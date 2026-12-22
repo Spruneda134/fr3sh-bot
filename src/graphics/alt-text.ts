@@ -52,7 +52,7 @@ export function sessionRecapAltText(input: SessionRecapGraphicInput): string {
 export function weeklyRecapAltText(input: WeeklyRecapGraphicInput): string {
   const date = formatSessionDateRange(input.startAt, input.endAt, input.timezone);
   const division = input.endingDivision ? ` Ending division: ${input.endingDivision.name}.` : "";
-  const text = `Weekly recap for ${date}: ${input.wins} wins, ${input.draws} draws, ${input.losses} losses; `
+  const text = `Weekly recap for ${date}: ${input.coverageIncomplete ? "incomplete coverage; archived matches only. " : ""}${input.wins} wins, ${input.draws} draws, ${input.losses} losses; `
     + `${input.goalsFor} goals scored, ${input.goalsAgainst} goals conceded, ${input.matches} matches played, `
     + `goal difference ${input.goalDifference > 0 ? "+" : ""}${input.goalDifference}.${division}`;
   if ([...text].length <= MAX_ALT_TEXT_LENGTH) return text;

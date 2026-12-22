@@ -346,6 +346,7 @@ function weeklyRecapInput(event: DetectedEvent, timezone: string): WeeklyRecapGr
   }
   return {
     period: "weekly",
+    coverageIncomplete: event.data.coverageIncomplete === true,
     wins, draws, losses, goalsFor, goalsAgainst, matches, goalDifference,
     startAt: intervalStartAt,
     endAt: new Date(end - 1).toISOString(),

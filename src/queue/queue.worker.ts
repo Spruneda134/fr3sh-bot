@@ -28,6 +28,7 @@ export interface QueueWorkerOptions {
   clubName?: string;
   timestampPolicy?: MatchTimestampPolicy;
   weeklyMinRatedAppearances?: number;
+  weeklyReconciliationIntervalHours?: number;
   characterNameOverrides?: Record<string, string>;
   /** Attaches generated match graphics to supported announcements; absent means text-only publishing. */
   graphics?: GraphicAttachmentProvider;
@@ -150,10 +151,24 @@ export class QueueWorker {
       ? await this.validateStandouts(event, item.text, names)
       : undefined;
     const recapProblem = event.type === "WEEKLY_RECAP" ? await this.validateWeeklyRecap(event, item.text) : undefined;
+    let approvalProblem: string | undefined;
+    if ((event.type === "WEEKLY_RECAP" || event.type === "WEEKLY_STANDOUTS") && event.data.coverageIncomplete === true) {
+      if (typeof event.data.weekKey !== "string" || !this.repository.validateWeeklyApprovalPublication
+        || !this.options.weeklyReconciliationIntervalHours || !this.options.timestampPolicy
+        || (event.type === "WEEKLY_RECAP" && event.data.graphicRequired !== true)) {
+        approvalProblem = "Historical approval evidence is unavailable.";
+      } else {
+        const approval = await this.repository.validateWeeklyApprovalPublication(
+          this.workerId, event.data.weekKey, event.id, this.options.weeklyReconciliationIntervalHours, this.options.timestampPolicy);
+        if (!approval.valid) approvalProblem = approval.reason ?? "Historical approval requires review.";
+      }
+    }
     const problem = queued.publicCopyVersion !== 2 ? "public copy version requires review"
       : unsafeMilestone || (event.type === "PLAYER_MILESTONE"
         && !claims.some(claim => claim && typeof claim === "object" && claim.kind === "player_milestone" && claim.scope === "ea_reported"))
         ? "local or unverified player milestone requires review"
+        : approvalProblem
+          ? approvalProblem
         : standoutProblem
           ? standoutProblem
         : recapProblem
@@ -186,7 +201,7 @@ export class QueueWorker {
         decision = { outcome: "ready" };
       } else if (prepared.status === "failed") {
         this.observe("graphics_failure", `${prepared.stage}:${prepared.kind ?? "unavailable"}`);
-        if (this.options.graphicsFallbackToText ?? true) {
+        if (event.data.graphicRequired !== true && (this.options.graphicsFallbackToText ?? true)) {
           decision = { outcome: "fallback", reason: `${prepared.stage}:${prepared.kind ?? "unavailable"}` };
           this.options.logger?.warn({ queueId: item.id, eventId: event.id, stage: prepared.stage, kind: prepared.kind, reason: decision.reason }, "Publishing text-only: graphic unavailable");
         } else {
@@ -195,10 +210,20 @@ export class QueueWorker {
           return this.holdForGraphic(item, prepared);
         }
       } else {
+        if (event.data.graphicRequired === true) {
+          if (!(await this.repository.recordGraphicDecision(item.id, this.workerId,
+            { outcome: "required", reason: prepared.reason }))) throw new Error("Could not record graphic decision.");
+          return this.holdForGraphic(item, { status: "failed", stage: "render", reason: prepared.reason, permanent: false });
+        }
         decision = { outcome: "not_applicable", reason: prepared.reason };
         this.options.logger?.info({ queueId: item.id, eventId: event.id, reason: prepared.reason }, "Graphic not applicable");
       }
     } else {
+      if (event.data.graphicRequired === true) {
+        if (!(await this.repository.recordGraphicDecision(item.id, this.workerId,
+          { outcome: "required", reason: "graphics_disabled" }))) throw new Error("Could not record graphic decision.");
+        return this.holdForGraphic(item, { status: "failed", stage: "render", reason: "graphics_disabled", permanent: false });
+      }
       this.options.logger?.info({ queueId: item.id, eventId: event.id, reason: "graphics_disabled" }, "Graphic not applicable");
     }
 
@@ -318,7 +343,8 @@ export class QueueWorker {
     const dateLabel = formatRecapDateRange(startAt, new Date(weekly ? end - 1 : end).toISOString(),
       this.options.timezone ?? "America/Chicago");
     if (!sameStandoutLeaders(leaders, computed)
-      || formatPlayerStandouts(computed, weekly ? "WEEKLY" : "SESSION", dateLabel, ranking) !== text) {
+      || formatPlayerStandouts(computed, weekly ? "WEEKLY" : "SESSION", dateLabel, ranking,
+        weekly && event.data.coverageIncomplete === true) !== text) {
       return "standout copy is not reproducible from archived match evidence";
     }
     return undefined;
@@ -387,12 +413,16 @@ export class QueueWorker {
     const attempts = item.attempts + 1;
     const error = `graphic_required: ${prepared.reason}`;
     if (attempts >= (this.options.maxRetries ?? 3)) {
-      await this.repository.failTweet(item.id, this.workerId, { status: "failed", attempts, error });
+      if (!(await this.repository.failTweet(item.id, this.workerId, { status: "failed", attempts, error }))) {
+        throw new Error("Could not hold the claimed queue item after graphic failure.");
+      }
       return { ...item, status: "failed", attempts, lastError: error };
     }
     const delaySeconds = prepared.retryAfterSeconds ?? (prepared.permanent ? AUTH_PAUSE_MS / 1000 : Math.min(3600, 60 * (2 ** attempts)));
     const nextAttemptAt = new Date(this.clock().getTime() + delaySeconds * 1000).toISOString();
-    await this.repository.failTweet(item.id, this.workerId, { status: "retrying", attempts, nextAttemptAt, error });
+    if (!(await this.repository.failTweet(item.id, this.workerId, { status: "retrying", attempts, nextAttemptAt, error }))) {
+      throw new Error("Could not retry the claimed queue item after graphic failure.");
+    }
     return { ...item, status: "retrying", attempts, nextAttemptAt, lastError: error };
   }
 

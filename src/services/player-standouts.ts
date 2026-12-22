@@ -238,11 +238,12 @@ export function formatPlayerStandouts(
   leaders: PlayerStandoutLeader[],
   period: "SESSION" | "WEEKLY",
   dateLabel: string,
-  ranking?: PlayerPerformanceRanking[]
+  ranking?: PlayerPerformanceRanking[],
+  coverageIncomplete = false
 ): string {
-  const header = `${period} STANDOUTS\n${dateLabel}\n`;
+  const header = `${period} STANDOUTS\n${dateLabel}\n${coverageIncomplete ? "Incomplete coverage: archived matches only.\n" : ""}`;
   let text = header;
-  if (ranking?.[0]) {
+  if (!coverageIncomplete && ranking?.[0]) {
     const candidate = `${text}\n${formatPlayerOfPeriod(ranking, period)}`;
     if (weightedTweetLength(candidate) <= MAX_TWEET_WEIGHT) text = candidate;
   }

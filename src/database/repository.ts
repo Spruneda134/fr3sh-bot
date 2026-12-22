@@ -326,6 +326,37 @@ export interface WeeklyReportRun {
   lastCheckedAt: string;
 }
 
+export interface WeeklyApprovalReview {
+  weekKey: string;
+  timestampPolicy: MatchTimestampPolicy;
+  intervalStartAt: string;
+  intervalEndAt: string;
+  gaps: CoverageGap[];
+  matches: Array<{
+    id: string;
+    completedAt: string;
+    opponentName: string;
+    clubScore: number;
+    opponentScore: number;
+    result: Match["result"];
+  }>;
+  matchIds: string[];
+  teamStats: unknown;
+  ranking: unknown;
+  teamPost: string;
+  standoutPost: string;
+  generatedEvents: Array<{ event: EventWithText; text: string }>;
+}
+
+export interface WeeklyApprovalCommand {
+  id: string;
+  weekKey: string;
+  status: "pending" | "processing";
+  previewId: string;
+  evidence: string;
+  review: WeeklyApprovalReview;
+}
+
 export interface BotRepository {
   readonly kind: "memory" | "supabase";
   getRuntimeConfiguration?(): Promise<{ revision:number; overrides:Record<string,unknown> }>;
@@ -337,6 +368,23 @@ export interface BotRepository {
     sessionId?:string;wasManual?:boolean;sessionBoundaryAt?:string;manualStartedAt?:string;detail?:string
   }): Promise<boolean>;
   getGamingSession?(sessionId: string): Promise<GamingSession | undefined>;
+  getWeeklyPreviewRequests?(workerId: string): Promise<Array<{ id: string; weekKey: string }>>;
+  getWeeklyApprovalEvidence?(workerId: string, weekKey: string, policy: MatchTimestampPolicy): Promise<string>;
+  finishWeeklyPreview?(input: {
+    workerId: string; previewId: string; status: "ready" | "rejected";
+    evidence?: string; review?: WeeklyApprovalReview; detail?: string;
+  }): Promise<void>;
+  getWeeklyApprovalCommands?(workerId: string): Promise<WeeklyApprovalCommand[]>;
+  acknowledgeWeeklyApproval?(input: {
+    workerId: string; commandId: string; status: "processing" | "failed" | "rejected"; detail?: string;
+  }): Promise<void>;
+  enqueueApprovedWeeklyReport?(input: {
+    workerId: string; commandId: string; evidence: string; review: WeeklyApprovalReview;
+    events: Array<{ event: EventWithText; text: string }>; report: WeeklyReportRun; ttlMinutes: number;
+  }): Promise<void>;
+  validateWeeklyApprovalPublication?(workerId: string, weekKey: string, eventId: string,
+    reconciliationHours: number, policy: MatchTimestampPolicy):
+    Promise<{ valid: boolean; reason?: string }>;
   saveManualSession?(session: GamingSession, workerId: string): Promise<void>;
   closeGamingSession?(sessionId: string, workerId: string, endedAt: string): Promise<GamingSession>;
   /** Throws if the backing store is unreachable. */

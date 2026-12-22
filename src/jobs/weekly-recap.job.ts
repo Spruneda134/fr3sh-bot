@@ -1,4 +1,4 @@
-import type { BotRepository, EventWithText, SyncState, WeeklyReportRun } from "../database/repository.js";
+import type { BotRepository, CoverageGap, EventWithText, SyncState, WeeklyReportRun } from "../database/repository.js";
 import type { Env } from "../config/env.js";
 import { AiGenerator } from "../generation/ai.generator.js";
 import { buildGenerationContext } from "../generation/context.js";
@@ -7,6 +7,7 @@ import { aggregateOverallPlayerPerformance, aggregatePlayerStandouts, formatPlay
 import {
   intervalsOverlapHalfOpen,
   weeklyReportWindowForNow,
+  weeklyReportWindowForWeek,
   type WeeklyReportWindow
 } from "../services/weekly-calendar.js";
 import { characterOverrides, publicCopyProblem, publicPlayerNames } from "../services/ea-members.js";
@@ -16,10 +17,18 @@ import { completionTimestampEvidence, type MatchTimestampPolicy } from "../servi
 import type { Match } from "../types/index.js";
 
 export interface WeeklyRecapOutcome {
-  status: "disabled" | "not_due" | "already_processed" | "withheld" | "queued" | "overlapping";
+  status: "disabled" | "not_due" | "already_processed" | "withheld" | "queued" | "overlapping" | "preview";
   weekKey?: string;
   reason?: string;
   matchCount?: number;
+  preview?: WeeklyApprovalPreview;
+}
+
+export interface WeeklyApprovalPreview {
+  report: WeeklyReportRun;
+  gaps: CoverageGap[];
+  matches: Match[];
+  events: Array<{ event: EventWithText; text: string }>;
 }
 
 export interface WeeklyRecapLogger {
@@ -39,7 +48,8 @@ function coverageProblem(
   matches: Match[],
   window: WeeklyReportWindow,
   now: Date,
-  env: Env
+  env: Env,
+  waiveCoverageGaps = false
 ): string | undefined {
   const start = Date.parse(window.startAt);
   const end = Date.parse(window.endAt);
@@ -58,7 +68,7 @@ function coverageProblem(
     || sync.warnings?.length || sync.clubWarnings?.length || sync.discrepancies.length > 0 || sync.candidate) {
     return "synchronization has unresolved failures or discrepancies";
   }
-  if (sync.gaps.some(gap => intervalsOverlapHalfOpen(gap.startAt, gap.endAt, window.startAt, window.endAt))) {
+  if (!waiveCoverageGaps && sync.gaps.some(gap => intervalsOverlapHalfOpen(gap.startAt, gap.endAt, window.startAt, window.endAt))) {
     return "a recorded coverage gap overlaps the reporting interval";
   }
   const pendingInInterval = pending.some(match => intervalMatches(match, window));
@@ -111,6 +121,42 @@ export class WeeklyRecapJob {
     if (!window) return { status: "not_due" };
     this.running = true;
     try {
+      return await this.evaluate(window, now, false);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  async previewHistorical(weekKey: string, now = new Date()): Promise<WeeklyRecapOutcome> {
+    if (this.running) return { status: "overlapping" };
+    if (!this.env.POST_WEEKLY_RECAPS || !this.env.POST_WEEKLY_STANDOUTS
+      || !this.env.GRAPHICS_ENABLED || !this.env.WEEKLY_RECAP_GRAPHICS_ENABLED) {
+      return { status: "disabled", weekKey, reason: "Weekly recaps, standouts and weekly graphics must be enabled." };
+    }
+    this.running = true;
+    try {
+      const report = await this.repository.getWeeklyReport(weekKey);
+      if (!report || report.status !== "withheld"
+        || report.reason !== "a recorded coverage gap overlaps the reporting interval") {
+        return { status: "withheld", weekKey, reason: "No report withheld for a recorded coverage gap exists." };
+      }
+      const calendar = weeklyReportWindowForWeek(weekKey, this.env.TIMEZONE);
+      const scheduledAt = new Date(report.scheduledAt);
+      const scheduledWindow = Number.isFinite(scheduledAt.getTime())
+        ? weeklyReportWindowForNow(scheduledAt, this.env.TIMEZONE, "00:00") : undefined;
+      if (Date.parse(calendar.startAt) !== Date.parse(report.intervalStartAt)
+        || Date.parse(calendar.endAt) !== Date.parse(report.intervalEndAt)
+        || scheduledWindow?.weekKey !== weekKey || scheduledAt.getTime() > now.getTime()
+        || Date.parse(report.intervalEndAt) >= now.getTime()) {
+        return { status: "withheld", weekKey, reason: "The stored historical reporting period is invalid." };
+      }
+      return await this.evaluate({ ...calendar, scheduledAt: report.scheduledAt }, now, true);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async evaluate(window: WeeklyReportWindow, now: Date, historicalPreview: boolean): Promise<WeeklyRecapOutcome> {
       const timestampPolicy: MatchTimestampPolicy = {
         eaSemantics: this.env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: this.env.LEGACY_MATCH_SOURCE
       };
@@ -135,20 +181,25 @@ export class WeeklyRecapJob {
         this.repository.listPendingMatches(),
         this.repository.hasUnverifiedCompetitiveMatchesObservedSince(window.startAt, timestampPolicy)
       ]);
+      const gaps = sync.gaps.filter(gap =>
+        intervalsOverlapHalfOpen(gap.startAt, gap.endAt, window.startAt, window.endAt));
+      if (historicalPreview && gaps.length === 0) {
+        return { status: "withheld", weekKey: window.weekKey, reason: "The recorded coverage gap no longer overlaps the reporting interval." };
+      }
       const problem = ambiguous
         ? "match completion timestamps are not verified; an observed match could belong to this reporting interval"
         : state
-        ? coverageProblem(sync, state.baselineEstablishedAt, pending, matches, window, now, this.env)
+        ? coverageProblem(sync, state.baselineEstablishedAt, pending, matches, window, now, this.env, historicalPreview)
         : "persistent bot state and its verified archive baseline are unavailable";
       if (problem) {
-        await this.repository.saveWeeklyReport(reportState(window, "withheld", problem, eligible, now));
+        if (!historicalPreview) await this.repository.saveWeeklyReport(reportState(window, "withheld", problem, eligible, now));
         this.logger?.warn({ weekKey: window.weekKey, matchCount: eligible.length, reason: problem }, "Weekly recap held for incomplete evidence");
         return { status: "withheld", weekKey: window.weekKey, reason: problem, matchCount: eligible.length };
       }
 
       if (eligible.length < this.env.MIN_MATCHES_FOR_WEEKLY_RECAP) {
         const reason = `only ${eligible.length} eligible matches are archived; ${this.env.MIN_MATCHES_FOR_WEEKLY_RECAP} required`;
-        await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
+        if (!historicalPreview) await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
         return { status: "withheld", weekKey: window.weekKey, reason, matchCount: eligible.length };
       }
 
@@ -170,13 +221,14 @@ export class WeeklyRecapJob {
           intervalStartAt: window.startAt,
           intervalEndAt: window.endAt,
           weekKey: window.weekKey,
-          recapDateLabel
+          recapDateLabel,
+          ...(historicalPreview ? { coverageIncomplete: true, graphicRequired: true } : {})
         }
       };
       const context = buildGenerationContext({ event, clubName: this.env.CLUB_NAME, matches: eligible, timestampPolicy });
       if (!context.facts.verified) {
         const reason = context.facts.unverifiedReason ?? "weekly recap facts could not be verified";
-        await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
+        if (!historicalPreview) await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
         return { status: "withheld", weekKey: window.weekKey, reason, matchCount: eligible.length };
       }
       const text = (await this.generator.generateDetailed(event, context)).text;
@@ -190,7 +242,7 @@ export class WeeklyRecapJob {
       const copyProblem = publicCopyProblem(text, memberState, names);
       if (copyProblem || !validateTweet(text)) {
         const reason = copyProblem ?? "generated weekly recap exceeds the supported tweet length";
-        await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
+        if (!historicalPreview) await this.repository.saveWeeklyReport(reportState(window, "withheld", reason, eligible, now));
         return { status: "withheld", weekKey: window.weekKey, reason, matchCount: eligible.length };
       }
 
@@ -211,23 +263,32 @@ export class WeeklyRecapJob {
               minimumRatedAppearances: this.env.WEEKLY_MIN_RATED_APPEARANCES,
               minimumPassAttempts,
               performanceModel: "fr3sh-player-v2",
+              ...(historicalPreview ? { coverageIncomplete: true } : {}),
               leaders
             }
           };
-          const standoutText = formatPlayerStandouts(leaders, "WEEKLY", recapDateLabel, ranking);
-          if (validateTweet(standoutText)) events.push({ event: standout, text: standoutText });
+          const standoutText = formatPlayerStandouts(leaders, "WEEKLY", recapDateLabel, ranking, historicalPreview);
+          if (validateTweet(standoutText) && (!historicalPreview || !publicCopyProblem(standoutText, memberState, names))) events.push({ event: standout, text: standoutText });
           else this.logger?.warn({ weekKey: window.weekKey }, "Weekly standouts could not fit a complete category within the post limit");
         }
       }
       const queuedReport = reportState(window, "queued", undefined, eligible, now);
+      if (historicalPreview) {
+        if (events.length !== 2) {
+          return { status: "withheld", weekKey: window.weekKey, reason: "An eligible standalone player standout could not be generated." };
+        }
+        return {
+          status: "preview",
+          weekKey: window.weekKey,
+          matchCount: eligible.length,
+          preview: { report: queuedReport, gaps, matches: eligible, events }
+        };
+      }
       await this.repository.enqueueEventPair(events, {
         ttlMinutes: this.env.MAX_TWEET_AGE_MINUTES,
         weeklyReport: queuedReport
       });
       this.logger?.info({ weekKey: window.weekKey, matchCount: eligible.length, events: events.length }, "Weekly recap pair queued");
       return { status: "queued", weekKey: window.weekKey, matchCount: eligible.length };
-    } finally {
-      this.running = false;
-    }
   }
 }

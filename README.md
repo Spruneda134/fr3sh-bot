@@ -27,6 +27,14 @@ The design emphasizes safe retries, persistent state, evidence-aware reporting, 
 - New EA ingestions retain each player's position for that match in sanitized match metadata. Earlier archived matches lack this evidence; the player's latest profile position must not be used as a historical substitute. The V1.5 migration exposes the new `matchPosition` field to archive readers.
 - The additive migration is `supabase/migrations/20261225000000_v150_manual_sessions_player_analytics.sql`. It is not applied by this repository automatically.
 
+## V1.6 work in progress
+
+The historical weekly approval workflow uses the existing recap and publishing queue. After the V1.5.2 chain, review the unapplied migrations `supabase/migrations/20261228000000_v160_reports_incidents.sql` and `supabase/migrations/20261229000000_v160_weekly_approval_execution.sql`, in that order. Never rewrite an applied migration or apply either file without an approved change window.
+
+An administrator requests a worker-generated preview, reviews all listed gaps, archived matches, rankings and intended posts, then explicitly confirms that preview. The lock-owning worker rechecks the evidence and independently validates the reporting period, reconciliation, timestamps, match minimums and public copy. It waives only the reviewed gaps and atomically queues one graphical recap and one dependent text standout; changed evidence requires a new preview. Both posts and the graphic disclose incomplete coverage, and the standalone post does not award Man of the Week. Existing dry-run, bot enablement, rate limits and publication safeguards still apply. The recap cannot fall back to text if its graphic is unavailable.
+
+The existing settings `POST_WEEKLY_RECAPS`, `POST_WEEKLY_STANDOUTS`, `GRAPHICS_ENABLED` and `WEEKLY_RECAP_GRAPHICS_ENABLED` must all be enabled to prepare an approval. No new runtime environment variables are required. The worker checks for work approximately once per minute; queue expiry starts when the pair is queued, not at the historical week. A short database table lock protects the evidence-to-queue transaction. Before any deployment, rehearse the migrations, lock contention, real Supabase roles, recovery and paused publication in isolated staging.
+
 ## Generated graphic examples
 
 These are real outputs from the local fixture preview commands; they use synthetic fixture data, not live club results.

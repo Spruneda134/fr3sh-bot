@@ -50,6 +50,7 @@ export interface SessionRecapGraphicInput extends RecapGraphicStats {
 export interface WeeklyRecapGraphicInput extends RecapGraphicStats {
   period: "weekly";
   endingDivision?: NormalizedDivision;
+  coverageIncomplete?: boolean;
 }
 
 export type RecapGraphicInput = SessionRecapGraphicInput | WeeklyRecapGraphicInput;

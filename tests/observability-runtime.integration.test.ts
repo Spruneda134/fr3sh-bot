@@ -323,7 +323,9 @@ describe("production observability wiring", () => {
       expect(calls.filter(name => name === "bot_get_incidents" || name === "bot_get_incident" || name === "bot_record_api_metric"
         || name === "bot_save_worker_health" || name === "bot_claim_notification" || name === "bot_status")).toEqual([]);
       expect(calls.filter(name => name === "bot_get_gaming_session_commands")).toHaveLength(2);
-      expect(calls.length).toBeLessThanOrEqual(16);
+      expect(calls.filter(name => name === "bot_get_weekly_preview_requests")).toHaveLength(2);
+      expect(calls.filter(name => name === "bot_get_weekly_report_approval_commands")).toHaveLength(2);
+      expect(calls.length).toBeLessThanOrEqual(20);
     } finally {
       vi.useRealTimers();
       await worker?.shutdown("TEST");
