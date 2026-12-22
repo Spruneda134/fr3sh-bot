@@ -69,6 +69,8 @@ describe("historical weekly approval under production database roles", () => {
     });
   }
   const previewSql = "select public.dashboard_request_weekly_preview($1,$2) r";
+  const regenerateSql = "select public.dashboard_regenerate_weekly_preview($1,$2) r";
+  const graphicSql = "select public.dashboard_get_weekly_preview_graphic($1,$2::uuid) r";
   const confirmSql = "select public.dashboard_confirm_weekly_preview($1,$2::uuid,$3,$4) r";
   const makeJob = (worker = "worker-a") => new WeeklyApprovalJob(repo,
     new WeeklyRecapJob(repo, env, new AiGenerator("", "test", false)), env, worker);
@@ -134,7 +136,7 @@ describe("historical weekly approval under production database roles", () => {
     expect(preview.rows[0]!.r.status).toBe("ready");
     expect(preview.rows[0]!.r.review.matches).toHaveLength(84);
     expect(preview.rows[0]!.r.review.discrepancies).toHaveLength(9);
-    expect(preview.rows[0]!.r.review.teamPost).toContain("Incomplete coverage");
+    expect(preview.rows[0]!.r.review.teamPost).toContain("Based on recorded matches.");
     expect(preview.rows[0]!.r.review.standoutPost).not.toContain("Man of the Week");
     const id=requested.rows[0]!.r.id;
     await expect(asRole("authenticated",outsider,confirmSql,[club.id,id,"scenario-approval",true])).rejects.toThrow(/UNAUTHORIZED/);
@@ -150,9 +152,13 @@ describe("historical weekly approval under production database roles", () => {
   it("previews, confirms, atomically queues and validates exactly one disclosed pair", async () => {
     const { id, review } = await readyPreview();
     expect(review.matches).toHaveLength(3);
-    expect(review.teamPost).toContain("Incomplete coverage: archived matches only.");
-    expect(review.standoutPost).toContain("Incomplete coverage: archived matches only.");
+    expect(review.teamPost).toContain("Based on recorded matches.");
+    expect(review.standoutPost).toContain("Based on recorded matches.");
     expect(review.standoutPost).not.toContain("Man of the Week");
+    const graphic = Buffer.from((await asRole<string>("authenticated",admin,graphicSql,[club.id,id])).rows[0]!.r,"base64");
+    expect(graphic.subarray(0,8)).toEqual(Buffer.from([137,80,78,71,13,10,26,10]));
+    await expect(asRole("authenticated",outsider,graphicSql,[club.id,id])).rejects.toThrow(/UNAUTHORIZED/);
+    await expect(asRole("anon","",graphicSql,[club.id,id])).rejects.toThrow(/permission denied/i);
     expect((await ctx.db.query("select id from public.tweet_queue")).rows).toHaveLength(0);
     await expect(asRole("authenticated", admin, confirmSql, [club.id, id, "approval-key-1", false])).rejects.toThrow(/CONFIRMATION_REQUIRED/);
     const approved = await asRole<{id:string}>("authenticated", admin, confirmSql, [club.id, id, "approval-key-1", true]);
@@ -168,9 +174,11 @@ describe("historical weekly approval under production database roles", () => {
     expect(queued.rows[0]!.data).toMatchObject({ coverageIncomplete: true, graphicRequired: true });
     const upload = vi.fn(async (_token: string, image: Buffer, alt: string) => {
       expect(image.subarray(0, 8)).toEqual(Buffer.from([137,80,78,71,13,10,26,10]));
-      expect(alt).toContain("incomplete coverage; archived matches only");
+      expect(image.equals(graphic)).toBe(true);
+      expect(alt).toContain("Based on recorded matches.");
       return { mediaId: "fake-media", expiresAt: "2099-01-01T00:00:00.000Z", bytes: image.length };
     });
+
     const graphics = new MatchGraphicAttachmentService({
       repository: repo, graphics: new GraphicsService({ clubName: "Fr3sh FC", postFriendlyMatches: false }),
       uploader: { upload }, tokens: { getAccessToken: async () => "fake-token", forceRefresh: async () => "fake-token",
@@ -195,6 +203,71 @@ describe("historical weekly approval under production database roles", () => {
     const statuses = await asRole<Array<{status:string}>>("authenticated", admin,
       "select public.dashboard_get_weekly_report_approvals($1) r", [club.id]);
     expect(statuses.rows[0]!.r[0]!.status).toBe("published");
+    await expect(asRole("authenticated",admin,regenerateSql,[club.id,week])).rejects.toThrow(/REPORT_NOT_ELIGIBLE/);
+  });
+
+  it("supersedes a preview and requires a fresh confirmation without queueing during regeneration", async () => {
+    const first = await readyPreview();
+    await expect(asRole("authenticated",outsider,regenerateSql,[club.id,week])).rejects.toThrow(/UNAUTHORIZED/);
+    await expect(asRole("anon","",regenerateSql,[club.id,week])).rejects.toThrow(/permission denied/i);
+    await ctx.db.query("update public.matches set club_score=3 where id=$1",["weekly-approval-match-0"]);
+    await ctx.db.query("update public.player_match_stats set goals=0 where match_id=$1",["weekly-approval-match-0"]);
+    const requested = await asRole<{id:string;status:string}>("authenticated",admin,regenerateSql,[club.id,week]);
+    const secondId = requested.rows[0]!.r.id;
+    expect(secondId).not.toBe(first.id);
+    await expect(asRole("authenticated",admin,confirmSql,[club.id,first.id,"old-preview-key",true])).rejects.toThrow(/PREVIEW_NOT_READY/);
+    await expect(asRole("authenticated",admin,graphicSql,[club.id,first.id])).rejects.toThrow(/PREVIEW_GRAPHIC_UNAVAILABLE/);
+    expect((await ctx.db.query("select id from public.tweet_queue")).rows).toHaveLength(0);
+    await makeJob().run(now);
+    const latest=await asRole<{id:string;status:string;completedAt:string;review:{
+      graphicDigest:string;teamPost:string;standoutPost:string;teamStats:{goalsFor:number}}}>(
+      "authenticated",admin,"select public.dashboard_get_weekly_preview($1,$2) r",[club.id,week]);
+    expect(latest.rows[0]!.r).toMatchObject({id:secondId,status:"ready",completedAt:expect.any(String),
+      review:{graphicDigest:expect.stringMatching(/^[a-f0-9]{64}$/),teamStats:{goalsFor:7}}});
+    expect(latest.rows[0]!.r.review.teamPost).not.toBe(first.review.teamPost);
+    expect(latest.rows[0]!.r.review.standoutPost).not.toBe(first.review.standoutPost);
+    await asRole("authenticated",admin,confirmSql,[club.id,secondId,"regenerated-key",true]);
+    await expect(asRole("authenticated",admin,regenerateSql,[club.id,week])).rejects.toThrow(/APPROVAL_ALREADY_ACTIVE/);
+    await makeJob().run(now);
+    await makeJob().run(now);
+    expect((await ctx.db.query("select id from public.tweet_queue")).rows).toHaveLength(2);
+  });
+
+  it("does not upload or publish if the approved graphic fingerprint changes", async () => {
+    const {id}=await readyPreview();
+    await asRole("authenticated",admin,confirmSql,[club.id,id,"graphic-change-key",true]);
+    await makeJob().run(now);
+    await ctx.db.query(`update public.detected_events
+      set data=jsonb_set(data,'{approvedGraphicDigest}',to_jsonb($1::text)) where id=$2`,["0".repeat(64),`weekly-recap:${week}`]);
+    const upload=vi.fn();
+    const graphics=new MatchGraphicAttachmentService({
+      repository:repo,graphics:new GraphicsService({clubName:"Fr3sh FC",postFriendlyMatches:false}),
+      uploader:{upload},tokens:{getAccessToken:async()=>"fake",forceRefresh:async()=>"fake",getGrantedScopes:async()=>["tweet.write","media"]},
+      config:{enabled:true,matchResultEnabled:true,weeklyRecapEnabled:true,timezone:"America/Chicago",
+        clubName:"Fr3sh FC",postFriendlyMatches:false,live:true}
+    });
+
+    const publish=vi.fn();
+    const worker=new QueueWorker(repo,{canPublish:true,publish} as unknown as TwitterPublisher,{
+      maxPerDay:25,minSeconds:0,clubName:"Fr3sh FC",timezone:"America/Chicago",
+      weeklyReconciliationIntervalHours:env.RECONCILIATION_INTERVAL_HOURS,
+      timestampPolicy:{eaSemantics:"completion",legacySource:"ea"},graphics,workerId:"worker-a"
+    });
+    expect((await worker.processOne())?.status).toBe("retrying");
+    expect(upload).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("discards a superseded in-flight preview and lets the worker finish its replacement", async () => {
+    const first=(await asRole<{id:string}>("authenticated",admin,previewSql,[club.id,week])).rows[0]!.r.id;
+    const next=(await asRole<{id:string}>("authenticated",admin,regenerateSql,[club.id,week])).rows[0]!.r.id;
+    await expect(repo.finishWeeklyPreview({workerId:"worker-a",previewId:first,status:"rejected",detail:"late"}))
+      .rejects.toThrow(/PREVIEW_NOT_PENDING/);
+    await makeJob().run(now);
+    const latest=await asRole<{id:string;status:string}>("authenticated",admin,
+      "select public.dashboard_get_weekly_preview($1,$2) r",[club.id,week]);
+    expect(latest.rows[0]!.r).toMatchObject({id:next,status:"ready"});
+    expect((await ctx.db.query("select id from public.tweet_queue")).rows).toHaveLength(0);
   });
 
   it("recovers a processing command after a worker restart without duplicate entries", async () => {

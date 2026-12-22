@@ -1,18 +1,25 @@
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 import type { Env } from "../config/env.js";
 import type { BotRepository, WeeklyApprovalCommand, WeeklyApprovalReview } from "../database/repository.js";
 import { RepositoryError } from "../database/repository.js";
 import type { WeeklyApprovalPreview, WeeklyRecapJob } from "./weekly-recap.job.js";
+import { weeklyRecapInput } from "../graphics/attachment.service.js";
+import { GraphicsService } from "../graphics/graphics.service.js";
 
 type ApprovalRepository = BotRepository & Required<Pick<BotRepository,
   "getWeeklyPreviewRequests" | "getWeeklyApprovalEvidence" | "finishWeeklyPreview"
   | "getWeeklyApprovalCommands" | "acknowledgeWeeklyApproval" | "enqueueApprovedWeeklyReport">>;
 
-function reviewFor(preview: WeeklyApprovalPreview, env: Env): WeeklyApprovalReview {
+async function reviewFor(preview: WeeklyApprovalPreview, env: Env, graphics: GraphicsService): Promise<{ review: WeeklyApprovalReview; graphic: string }> {
   const [recap, standout] = preview.events;
   if (!recap || !standout) throw new Error("Historical preview is missing its report pair.");
-  return {
+  const image = await graphics.renderWeeklyRecap(weeklyRecapInput(recap.event, env.TIMEZONE));
+  const graphicDigest = createHash("sha256").update(image).digest("hex");
+  recap.event.data.approvedGraphicDigest = graphicDigest;
+  const review: WeeklyApprovalReview = {
     weekKey: preview.report.weekKey,
+    graphicDigest,
     timestampPolicy: { eaSemantics: env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: env.LEGACY_MATCH_SOURCE },
     intervalStartAt: preview.report.intervalStartAt,
     intervalEndAt: preview.report.intervalEndAt,
@@ -30,10 +37,12 @@ function reviewFor(preview: WeeklyApprovalPreview, env: Env): WeeklyApprovalRevi
     standoutPost: standout.text,
     generatedEvents: preview.events
   };
+  return { review, graphic: image.toString("base64") };
 }
 
 export class WeeklyApprovalJob {
   private readonly repository: ApprovalRepository;
+  private readonly graphics: GraphicsService;
   private running = false;
 
   constructor(
@@ -48,6 +57,7 @@ export class WeeklyApprovalJob {
       throw new Error("The repository does not support weekly approvals.");
     }
     this.repository = repository as ApprovalRepository;
+    this.graphics = new GraphicsService({ clubName: env.CLUB_NAME, postFriendlyMatches: env.POST_FRIENDLY_MATCHES, timezone: env.TIMEZONE });
   }
 
   async run(now = new Date()): Promise<boolean> {
@@ -82,9 +92,18 @@ export class WeeklyApprovalJob {
         });
         return true;
       }
-      const review = reviewFor(outcome.preview, this.env);
+      let generated: Awaited<ReturnType<typeof reviewFor>>;
+      try {
+        generated = await reviewFor(outcome.preview, this.env, this.graphics);
+      } catch (error) {
+        await this.repository.finishWeeklyPreview({
+          workerId: this.workerId, previewId: request.id, status: "rejected",
+          detail: `Weekly graphic preview could not be rendered: ${error instanceof Error ? error.message : "unknown rendering error"}.`
+        });
+        return true;
+      }
       await this.repository.finishWeeklyPreview({
-        workerId: this.workerId, previewId: request.id, status: "ready", evidence, review
+        workerId: this.workerId, previewId: request.id, status: "ready", evidence, ...generated
       });
       return true;
     } finally {
@@ -109,7 +128,7 @@ export class WeeklyApprovalJob {
       await reject(outcome.reason ?? `The report is ${outcome.status}.`);
       return;
     }
-    const review = reviewFor(outcome.preview, this.env);
+    const { review } = await reviewFor(outcome.preview, this.env, this.graphics);
     if (!isDeepStrictEqual(JSON.parse(JSON.stringify(review)), command.review)) {
       await reject("The report or its generated copy changed after approval. Confirm a new preview.");
       return;

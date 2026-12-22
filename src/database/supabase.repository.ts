@@ -106,11 +106,11 @@ export class SupabaseRepository implements BotRepository {
 
   async finishWeeklyPreview(input: {
     workerId: string; previewId: string; status: "ready" | "rejected";
-    evidence?: string; review?: WeeklyApprovalReview; detail?: string;
+    evidence?: string; review?: WeeklyApprovalReview; graphic?: string; detail?: string;
   }): Promise<void> {
     await this.call("bot_finish_weekly_preview", {
       worker_id: input.workerId, preview_id: input.previewId, status: input.status,
-      evidence: input.evidence, review: input.review, detail: input.detail
+      evidence: input.evidence, review: input.review, graphic: input.graphic, detail: input.detail
     });
   }
 

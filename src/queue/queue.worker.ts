@@ -154,7 +154,9 @@ export class QueueWorker {
     const recapProblem = event.type === "WEEKLY_RECAP" ? await this.validateWeeklyRecap(event, item.text) : undefined;
     let approvalProblem: string | undefined;
     if ((event.type === "WEEKLY_RECAP" || event.type === "WEEKLY_STANDOUTS") && event.data.coverageIncomplete === true) {
-      if (typeof event.data.weekKey !== "string" || !this.repository.validateWeeklyApprovalPublication
+      if (!item.text.includes("Based on recorded matches.")) {
+        approvalProblem = "Historical report copy requires a new preview and approval.";
+      } else if (typeof event.data.weekKey !== "string" || !this.repository.validateWeeklyApprovalPublication
         || !this.options.weeklyReconciliationIntervalHours || !this.options.timestampPolicy
         || (event.type === "WEEKLY_RECAP" && event.data.graphicRequired !== true)) {
         approvalProblem = "Historical approval evidence is unavailable.";

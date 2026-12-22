@@ -1,4 +1,5 @@
 import type { BotRepository } from "../database/repository.js";
+import { createHash } from "node:crypto";
 import type { DetectedEvent, Match } from "../types/index.js";
 import { hasMediaScope, type OAuthTokenManager } from "../twitter/oauth.js";
 import { MediaUploadError, type MediaFailureKind, type XMediaUploader } from "../twitter/media.js";
@@ -59,7 +60,7 @@ type TokenSource = Pick<OAuthTokenManager, "getAccessToken" | "forceRefresh" | "
 const REUSE_MARGIN_MS = 60_000;
 
 export class MatchGraphicAttachmentService implements GraphicAttachmentProvider {
-  private readonly uploads = new Map<string, { mediaId: string; expiresAt: number }>();
+  private readonly uploads = new Map<string, { mediaId: string; expiresAt: number; digest: string }>();
 
   constructor(
     private readonly deps: {
@@ -112,7 +113,8 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
     logger?.info({ queueId, eventId: event.id, eventType: event.type }, "Graphic-eligible announcement detected");
 
     const cached = this.uploads.get(queueId);
-    if (cached && cached.expiresAt - this.now > REUSE_MARGIN_MS) {
+    if (cached && cached.expiresAt - this.now > REUSE_MARGIN_MS
+      && (event.data.approvedGraphicDigest === undefined || event.data.approvedGraphicDigest === cached.digest)) {
       logger?.info({ queueId }, "Reusing previously uploaded graphic media");
       return { status: "ready", mediaId: cached.mediaId, reused: true };
     }
@@ -151,6 +153,11 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
         ? { status: "not_applicable", reason: rendered.failure }
         : this.fail(queueId, "render", rendered.failure, true);
     }
+    if (weeklyRecap && event.data.approvedGraphicDigest !== undefined
+      && (typeof event.data.approvedGraphicDigest !== "string"
+        || createHash("sha256").update(rendered.image).digest("hex") !== event.data.approvedGraphicDigest)) {
+      return this.fail(queueId, "render", "The weekly recap graphic changed after approval.", true);
+    }
 
     const altText = transition
       ? divisionMovementAltText({ direction: transition.direction, previousName: transition.previous.name, newName: transition.next.name }, config.clubName)
@@ -159,7 +166,8 @@ export class MatchGraphicAttachmentService implements GraphicAttachmentProvider 
         : matchResultAltText(matchForGraphic!, config.clubName);
     try {
       const uploaded = await this.upload(rendered.image, altText);
-      this.uploads.set(queueId, { mediaId: uploaded.mediaId, expiresAt: Date.parse(uploaded.expiresAt) });
+      this.uploads.set(queueId, { mediaId: uploaded.mediaId, expiresAt: Date.parse(uploaded.expiresAt),
+        digest: createHash("sha256").update(rendered.image).digest("hex") });
       logger?.info({ queueId, bytes: uploaded.bytes, expiresAt: uploaded.expiresAt }, "Graphic uploaded to X media storage");
       return { status: "ready", mediaId: uploaded.mediaId, reused: false };
     } catch (error) {
@@ -319,7 +327,7 @@ function sessionRecapInput(event: DetectedEvent, timezone: string): SessionRecap
   return { wins, draws, losses, goalsFor, goalsAgainst, matches, goalDifference, startAt, endAt, timezone, endingDivision };
 }
 
-function weeklyRecapInput(event: DetectedEvent, timezone: string): WeeklyRecapGraphicInput {
+export function weeklyRecapInput(event: DetectedEvent, timezone: string): WeeklyRecapGraphicInput {
   const recap = event.data.recap;
   if (!recap || typeof recap !== "object" || Array.isArray(recap)) throw new Error("Missing weekly recap facts.");
   const data = recap as Record<string, unknown>;

@@ -241,7 +241,7 @@ export function formatPlayerStandouts(
   ranking?: PlayerPerformanceRanking[],
   coverageIncomplete = false
 ): string {
-  const header = `${period} STANDOUTS\n${dateLabel}\n${coverageIncomplete ? "Incomplete coverage: archived matches only.\n" : ""}`;
+  const header = `${period} STANDOUTS\n${dateLabel}\n${coverageIncomplete ? "Based on recorded matches.\n" : ""}`;
   let text = header;
   if (!coverageIncomplete && ranking?.[0]) {
     const candidate = `${text}\n${formatPlayerOfPeriod(ranking, period)}`;

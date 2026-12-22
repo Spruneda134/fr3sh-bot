@@ -329,6 +329,7 @@ export interface WeeklyReportRun {
 
 export interface WeeklyApprovalReview {
   weekKey: string;
+  graphicDigest: string;
   timestampPolicy: MatchTimestampPolicy;
   intervalStartAt: string;
   intervalEndAt: string;
@@ -375,7 +376,7 @@ export interface BotRepository {
   getWeeklyApprovalEvidence?(workerId: string, weekKey: string, policy: MatchTimestampPolicy): Promise<string>;
   finishWeeklyPreview?(input: {
     workerId: string; previewId: string; status: "ready" | "rejected";
-    evidence?: string; review?: WeeklyApprovalReview; detail?: string;
+    evidence?: string; review?: WeeklyApprovalReview; graphic?: string; detail?: string;
   }): Promise<void>;
   getWeeklyApprovalCommands?(workerId: string): Promise<WeeklyApprovalCommand[]>;
   acknowledgeWeeklyApproval?(input: {

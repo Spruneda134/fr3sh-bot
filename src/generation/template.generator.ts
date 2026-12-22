@@ -78,7 +78,7 @@ export class TemplateGenerator {
     const lines = [
       `${club.toUpperCase()} | ${period} RECAP`,
       ...(typeof data.recapDateLabel === "string" ? [data.recapDateLabel, ""] : []),
-      ...(period === "WEEKLY" && data.coverageIncomplete === true ? ["Incomplete coverage: archived matches only."] : []),
+      ...(period === "WEEKLY" && data.coverageIncomplete === true ? ["Based on recorded matches."] : []),
       `${String(data.matches)} matches | ${String(data.wins)}W ${String(data.draws)}D ${String(data.losses)}L`,
       data.goalsAgainst !== undefined ? `${String(data.goalsFor)} scored, ${String(data.goalsAgainst)} conceded.` : `${String(data.goalsFor)} goals scored.`
     ];
