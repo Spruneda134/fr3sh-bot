@@ -17,6 +17,7 @@ function reviewFor(preview: WeeklyApprovalPreview, env: Env): WeeklyApprovalRevi
     intervalStartAt: preview.report.intervalStartAt,
     intervalEndAt: preview.report.intervalEndAt,
     gaps: preview.gaps,
+    discrepancies: preview.discrepancies,
     matches: preview.matches.map(match => ({
       id: match.id, completedAt: match.completedAt, opponentName: match.opponentName,
       clubScore: match.clubScore, opponentScore: match.opponentScore, result: match.result
@@ -24,6 +25,7 @@ function reviewFor(preview: WeeklyApprovalPreview, env: Env): WeeklyApprovalRevi
     matchIds: preview.report.matchIds,
     teamStats: recap.event.data.recap,
     ranking: recap.event.data.performance,
+    standings: recap.event.data.standings,
     teamPost: recap.text,
     standoutPost: standout.text,
     generatedEvents: preview.events

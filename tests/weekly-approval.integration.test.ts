@@ -83,6 +83,70 @@ describe("historical weekly approval under production database roles", () => {
     return { id, review: read.rows[0]!.r.review };
   }
 
+  it("reviews and queues the production-shaped 84-match historical discrepancy without duplicates", async () => {
+    await ctx.reset();
+    await repo.ensureClub();
+    const productionWeek = "2026-12-14";
+    const matches: Match[] = Array.from({length:84}, (_,i) => ({
+      id:`december-match-${i}`, completedAt:new Date(Date.parse("2026-12-14T08:00:00Z")+i*3_600_000).toISOString(),
+      completedAtVerified:true, opponentName:"Rivals", clubScore:2, opponentScore:1,
+      result:"win", competitionType:"league", completed:true, raw:null,
+      playerStats:[{playerId:"player-a",username:"PrivateTag",matchPosition:"ST",goals:1,assists:0,rating:8,secondsPlayed:5400}]
+    }));
+    await repo.initializeBaseline({matches,now:"2026-12-01T00:00:00Z"});
+    await ctx.db.query("insert into public.dashboard_administrators(auth_user_id,club_id) values($1,$2)",[admin,club.id]);
+    await ctx.db.query(`insert into public.ea_player_identities(club_id,player_id,gamertag,character_name)
+      values($1,'player-a','PrivateTag','Ace')`,[club.id]);
+    const sync=await repo.getSyncState();
+    sync.lastFullAt=new Date(now.getTime()-1000).toISOString();
+    sync.lastMatchAt=sync.lastFullAt;
+    sync.lastClubAt=sync.lastFullAt;
+    sync.lastMemberAt=sync.lastFullAt;
+    sync.gaps=[{id:"gap:counter",startAt:"2026-12-14T13:47:09.024Z",endAt:"2026-12-15T02:37:47.419Z",
+      status:"pending",evidence:"counter"}];
+    sync.discrepancies=[
+      {scope:"club",subject:"club",metric:"gamesPlayed",eaDelta:99,archivedDelta:95},
+      {scope:"club",subject:"club",metric:"wins",eaDelta:39,archivedDelta:37},
+      {scope:"club",subject:"club",metric:"draws",eaDelta:16,archivedDelta:15},
+      {scope:"club",subject:"club",metric:"losses",eaDelta:44,archivedDelta:43},
+      {scope:"club",subject:"club",metric:"goalsFor",eaDelta:271,archivedDelta:255},
+      {scope:"club",subject:"club",metric:"goalsAgainst",eaDelta:264,archivedDelta:256},
+      {scope:"player",subject:"player-a",metric:"appearances",eaDelta:99,archivedDelta:95},
+      {scope:"player",subject:"player-a",metric:"goals",eaDelta:20,archivedDelta:18},
+      {scope:"player",subject:"player-a",metric:"assists",eaDelta:10,archivedDelta:8}
+    ];
+    await repo.saveSyncState(sync);
+    await repo.saveWeeklyReport({weekKey:productionWeek,intervalStartAt:"2026-12-14T06:00:00Z",
+      intervalEndAt:"2026-12-21T06:00:00Z",scheduledAt:"2026-12-21T18:00:00Z",status:"withheld",
+      reason:"synchronization has unresolved failures or discrepancies",matchCount:84,
+      matchIds:matches.map(match=>match.id),lastCheckedAt:now.toISOString()});
+    expect(await repo.acquireLock("fr3sh-bot-worker","worker-a",120)).toBe(true);
+    const reports=await asRole<{weekly:Array<{reason:string;completenessIssues:{gaps:unknown[];discrepancies:unknown[]}}>} >(
+      "authenticated",admin,"select public.dashboard_get_reports($1) r",[club.id]);
+    expect(reports.rows[0]!.r.weekly[0]).toMatchObject({reason:"synchronization has unresolved failures or discrepancies",
+      completenessIssues:{gaps:[expect.anything()],discrepancies:expect.arrayContaining([{scope:"club",subject:"club",
+        metric:"gamesPlayed",eaDelta:99,archivedDelta:95}])}});
+    await expect(asRole("authenticated",outsider,previewSql,[club.id,productionWeek])).rejects.toThrow(/UNAUTHORIZED/);
+    const requested=await asRole<{id:string}>("authenticated",admin,previewSql,[club.id,productionWeek]);
+    await makeJob().run(now);
+    const preview=await asRole<{status:string;review:{matches:unknown[];discrepancies:unknown[];teamPost:string;standoutPost:string}}>(
+      "authenticated",admin,"select public.dashboard_get_weekly_preview($1,$2) r",[club.id,productionWeek]);
+    expect(preview.rows[0]!.r.status).toBe("ready");
+    expect(preview.rows[0]!.r.review.matches).toHaveLength(84);
+    expect(preview.rows[0]!.r.review.discrepancies).toHaveLength(9);
+    expect(preview.rows[0]!.r.review.teamPost).toContain("Incomplete coverage");
+    expect(preview.rows[0]!.r.review.standoutPost).not.toContain("Man of the Week");
+    const id=requested.rows[0]!.r.id;
+    await expect(asRole("authenticated",outsider,confirmSql,[club.id,id,"scenario-approval",true])).rejects.toThrow(/UNAUTHORIZED/);
+    await asRole("authenticated",admin,confirmSql,[club.id,id,"scenario-approval",true]);
+    await asRole("authenticated",admin,confirmSql,[club.id,id,"scenario-approval",true]);
+    await makeJob().run(now);
+    await makeJob().run(now);
+    expect((await ctx.db.query("select event_id from public.tweet_queue order by event_id")).rows).toEqual([
+      {event_id:`weekly-recap:${productionWeek}`},{event_id:`weekly-standouts:${productionWeek}`}
+    ]);
+  });
+
   it("previews, confirms, atomically queues and validates exactly one disclosed pair", async () => {
     const { id, review } = await readyPreview();
     expect(review.matches).toHaveLength(3);
@@ -142,6 +206,34 @@ describe("historical weekly approval under production database roles", () => {
     expect(await makeJob("worker-b").run(now)).toBe(true);
     expect(await makeJob("worker-b").run(now)).toBe(false);
     expect((await ctx.db.query("select id from public.tweet_queue")).rows).toHaveLength(2);
+  });
+
+  it("allows review of classified cumulative deficits even without a dated overlapping gap", async () => {
+    const sync=await repo.getSyncState();
+    sync.gaps=[];
+    sync.discrepancies=[{scope:"player",subject:"player-a",metric:"appearances",eaDelta:4,archivedDelta:3}];
+    await repo.saveSyncState(sync);
+    const {id}=await readyPreview();
+    await asRole("authenticated",admin,confirmSql,[club.id,id,"discrepancy-only",true]);
+    await makeJob().run(now);
+    expect((await ctx.db.query("select event_id from public.tweet_queue")).rows).toHaveLength(2);
+  });
+
+  it("only treats a pending candidate as historical when it identifies the reviewed gap and deficit", async () => {
+    const sync=await repo.getSyncState();
+    sync.discrepancies=[{scope:"club",subject:"club",metric:"gamesPlayed",eaDelta:99,archivedDelta:95}];
+    sync.candidate={startAt:sync.gaps[0]!.startAt,firstSeenAt:"2024-01-05T00:00:00Z",signature:"old-gap",deficit:4};
+    await repo.saveSyncState(sync);
+    const {id}=await readyPreview();
+    const changed=await repo.getSyncState();
+    changed.candidate={...changed.candidate!,startAt:"2024-01-06T00:00:00Z"};
+    await repo.saveSyncState(changed);
+    await expect(asRole("authenticated",admin,confirmSql,[club.id,id,"new-candidate",true])).rejects.toThrow(/PREVIEW_STALE/);
+    const request=await asRole<{id:string}>("authenticated",admin,previewSql,[club.id,week]);
+    await makeJob().run(now);
+    const state=await ctx.db.query<{status:string;detail:string}>(
+      "select status,detail from public.weekly_report_approval_previews where id=$1",[request.rows[0]!.r.id]);
+    expect(state.rows[0]).toMatchObject({status:"rejected",detail:expect.stringMatching(/pending verification/)});
   });
 
   it("does not duplicate the pair when the automatic weekly scheduler runs concurrently", async () => {
@@ -238,6 +330,15 @@ describe("historical weekly approval under production database roles", () => {
     expect((await ctx.db.query("select id from public.weekly_report_approval_commands")).rows).toHaveLength(0);
   });
 
+  it("rejects a preview if member synchronization fails after review", async () => {
+    const { id } = await readyPreview();
+    const sync = await repo.getSyncState();
+    sync.memberUnavailable = true;
+    await repo.saveSyncState(sync);
+    await expect(asRole("authenticated", admin, confirmSql, [club.id, id, "member-failure-key", true]))
+      .rejects.toThrow(/PREVIEW_STALE/);
+  });
+
   it("revalidates routine healthy synchronization without invalidating unchanged report data", async () => {
     const { id } = await readyPreview();
     await ctx.db.query(`update public.ea_player_identities set updated_at=now(),trusted='{"goals":99}'::jsonb where club_id=$1`, [club.id]);
@@ -285,6 +386,21 @@ describe("historical weekly approval under production database roles", () => {
     expect((await ctx.db.query("select id from public.tweet_queue")).rows).toHaveLength(0);
   });
 
+  it("reevaluates an older withheld week under service_role after temporary issues recover", async () => {
+    const sync = await repo.getSyncState();
+    sync.gaps = [];
+    await repo.saveSyncState(sync);
+    expect(await repo.getNextWithheldWeeklyReport(now.toISOString())).toMatchObject({weekKey:week,status:"withheld"});
+    await expect(asRole("authenticated", admin, "select public.bot_get_next_withheld_weekly_report($1::jsonb)",
+      [JSON.stringify({club_id:club.id,now:now.toISOString()})])).rejects.toThrow(/permission denied/i);
+    const job = new WeeklyRecapJob(repo, env, new AiGenerator("", "test", false));
+    const first = await job.run(now);
+    const result = first.weekKey === week ? first : await job.run(now);
+    expect(result).toMatchObject({status:"queued",weekKey:week});
+    expect((await ctx.db.query<{event_id:string}>("select event_id from public.tweet_queue order by event_id"))
+      .rows.map(row => row.event_id)).toEqual([`weekly-recap:${week}`,`weekly-standouts:${week}`]);
+  });
+
   it("enforces role, club and worker-lock boundaries", async () => {
     await expect(asRole("anon", "", previewSql, [club.id, week])).rejects.toThrow(/permission denied/i);
     await expect(asRole("authenticated", outsider, previewSql, [club.id, week])).rejects.toThrow(/UNAUTHORIZED/);
@@ -297,8 +413,13 @@ describe("historical weekly approval under production database roles", () => {
     await expect(repo.getWeeklyApprovalCommands("not-the-worker")).rejects.toThrow(/WORKER_LOCK_REQUIRED/);
     for (const role of ["anon", "authenticated", "service_role"] as const) {
       await expect(asRole(role, admin, "select * from public.weekly_report_approval_previews", [])).rejects.toThrow(/permission denied/i);
+      await expect(asRole(role, admin, "select public.bot_weekly_completeness_issues($1,$2::date)", [club.id, week]))
+        .rejects.toThrow(/permission denied/i);
+      await expect(asRole(role, admin, "select public.bot_weekly_approval_evidence($1,$2::date,'{}'::jsonb)", [club.id, week]))
+        .rejects.toThrow(/permission denied/i);
     }
     for (const name of ["bot_enqueue_approved_weekly_report(jsonb)", "bot_validate_weekly_approval_publication(jsonb)",
+      "dashboard_request_weekly_preview(text,text)", "dashboard_get_reports(text)", "bot_get_next_withheld_weekly_report(jsonb)",
       "dashboard_confirm_weekly_preview(text,uuid,text,boolean)"]) {
       const settings = await ctx.db.query<{prosecdef:boolean;proconfig:string[]}>(
         "select prosecdef,proconfig from pg_proc where oid=$1::regprocedure", [`public.${name}`]);

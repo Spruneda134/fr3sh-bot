@@ -248,6 +248,13 @@ export class MemoryRepository implements BotRepository {
     return report ? structuredClone(report) : null;
   }
 
+  async getNextWithheldWeeklyReport(now: string): Promise<WeeklyReportRun | null> {
+    const report = [...this.weeklyReports.values()]
+      .filter(item => item.status === "withheld" && Date.parse(item.scheduledAt) <= Date.parse(now))
+      .sort((a, b) => Date.parse(a.lastCheckedAt) - Date.parse(b.lastCheckedAt) || a.weekKey.localeCompare(b.weekKey))[0];
+    return report ? structuredClone(report) : null;
+  }
+
   async saveWeeklyReport(report: WeeklyReportRun): Promise<void> {
     const existing = this.weeklyReports.get(report.weekKey);
     if (existing?.status === "queued" || existing?.status === "skipped") return;

@@ -302,6 +302,7 @@ export interface SyncState {
   clubAnchor?: { at: string; snapshot: ClubSnapshot; settled?: boolean };
   memberAnchor?: { at: string; identities: EaPlayerIdentity[] };
   candidate?: { startAt: string; firstSeenAt: string; signature: string; deficit: number };
+  verifiedCoverage?: { startAt: string; endAt: string; timestampPolicy: MatchTimestampPolicy };
   discrepancies: SyncDiscrepancy[];
   gaps: CoverageGap[];
   clubGames?: number;
@@ -332,6 +333,7 @@ export interface WeeklyApprovalReview {
   intervalStartAt: string;
   intervalEndAt: string;
   gaps: CoverageGap[];
+  discrepancies: SyncDiscrepancy[];
   matches: Array<{
     id: string;
     completedAt: string;
@@ -343,6 +345,7 @@ export interface WeeklyApprovalReview {
   matchIds: string[];
   teamStats: unknown;
   ranking: unknown;
+  standings: unknown;
   teamPost: string;
   standoutPost: string;
   generatedEvents: Array<{ event: EventWithText; text: string }>;
@@ -408,6 +411,7 @@ export interface BotRepository {
     options?: { sessionId?: string; ttlMinutes?: number; weeklyReport?: WeeklyReportRun }
   ): Promise<number>;
   getWeeklyReport(weekKey: string): Promise<WeeklyReportRun | null>;
+  getNextWithheldWeeklyReport(now: string): Promise<WeeklyReportRun | null>;
   saveWeeklyReport(report: WeeklyReportRun): Promise<void>;
   hasEvent(eventId: string): Promise<boolean>;
   recentTweets(limit?: number): Promise<string[]>;

@@ -365,6 +365,15 @@ export class SupabaseRepository implements BotRepository {
     return data.report as unknown as WeeklyReportRun;
   }
 
+  async getNextWithheldWeeklyReport(now: string): Promise<WeeklyReportRun | null> {
+    const data = await this.call<Json>("bot_get_next_withheld_weekly_report", { now });
+    if (data.exists === false) return null;
+    if (data.exists !== true || !data.report || typeof data.report !== "object") {
+      throw new RepositoryError("Withheld weekly report query returned an invalid response.", "bot_get_next_withheld_weekly_report");
+    }
+    return data.report as unknown as WeeklyReportRun;
+  }
+
   async saveWeeklyReport(report: WeeklyReportRun): Promise<void> {
     await this.call("bot_save_weekly_report", { report });
   }

@@ -1,5 +1,7 @@
 import type { CoverageGap, EaPlayerIdentity, SyncDiscrepancy, SyncState } from "../database/repository.js";
 import type { ClubSnapshot, Match } from "../types/index.js";
+import { completionTimestampEvidence, type MatchTimestampPolicy } from "./match-timestamp-policy.js";
+import { intervalsOverlapHalfOpen } from "./weekly-calendar.js";
 
 const CONFIRMATION_DELAY_MS = 15 * 60_000;
 const clubMetrics = ["gamesPlayed", "wins", "draws", "losses", "goalsFor", "goalsAgainst"] as const;
@@ -93,6 +95,74 @@ export function comparablePlayerDeltas(
     }
   }
   return result;
+}
+
+export function isHistoricalCoverageCandidate(state: SyncState, before: string): boolean {
+  const candidate = state.candidate;
+  const boundary = Date.parse(before);
+  if (!candidate || !Number.isFinite(boundary) || !Number.isSafeInteger(candidate.deficit) || candidate.deficit <= 0) return false;
+  return state.gaps.some(gap => gap.startAt === candidate.startAt && Date.parse(gap.endAt) <= boundary)
+    && state.discrepancies.some(item => item.scope === "club" && item.metric === "gamesPlayed"
+      && item.eaDelta - item.archivedDelta === candidate.deficit);
+}
+
+export function safeHistoricalDiscrepancy(item: SyncDiscrepancy): boolean {
+  const metrics = item.scope === "club"
+    ? ["gamesPlayed", "wins", "draws", "losses", "goalsFor", "goalsAgainst", "leagueMatches", "playoffMatches"]
+    : item.scope === "player" ? ["appearances", "goals", "assists"] : [];
+  return metrics.includes(item.metric) && Boolean(item.subject)
+    && Number.isSafeInteger(item.eaDelta) && Number.isSafeInteger(item.archivedDelta)
+    && item.archivedDelta >= 0 && item.eaDelta > item.archivedDelta;
+}
+
+export function hasIndependentWeeklyCoverage(
+  state: SyncState, startAt: string, endAt: string, policy: MatchTimestampPolicy, now: Date
+): boolean {
+  const start = Date.parse(startAt);
+  const end = Date.parse(endAt);
+  const proof = state.verifiedCoverage;
+  if (!proof) return false;
+  return Number.isFinite(start) && Number.isFinite(end) && start < end
+    && proof.timestampPolicy?.eaSemantics === policy.eaSemantics && proof.timestampPolicy?.legacySource === policy.legacySource
+    && Date.parse(proof.startAt) <= start && Date.parse(proof.endAt) >= end && Date.parse(proof.endAt) <= now.getTime()
+    && state.discrepancies.every(safeHistoricalDiscrepancy)
+    && !state.gaps.some(gap => intervalsOverlapHalfOpen(gap.startAt, gap.endAt, startAt, endAt))
+    && (!state.discrepancies.some(item => item.scope === "player")
+      || Boolean(state.lastMemberAt && Date.parse(state.lastMemberAt) >= end && Date.parse(state.lastMemberAt) <= now.getTime()));
+}
+
+export function updateVerifiedCoverage(input: {
+  previous: SyncState; current: SyncState; now: string; matches: Match[]; ambiguous: boolean; policy: MatchTimestampPolicy;
+}): SyncState["verifiedCoverage"] {
+  const { previous, current, matches, now, ambiguous } = input;
+  const start = previous.lastMatchAt;
+  const unhealthy = (state: SyncState) => state.consecutiveFailures > 0 || state.matchError || state.clubError
+    || state.pollError || state.memberUnavailable || state.warnings?.length || state.clubWarnings?.length
+    || (state.candidate && (!start || !isHistoricalCoverageCandidate(state, start)));
+  const deficits = (state: SyncState) => JSON.stringify(state.discrepancies.map(item =>
+    [item.scope, item.subject, item.metric, item.eaDelta - item.archivedDelta]).sort((a, b) =>
+    JSON.stringify(a).localeCompare(JSON.stringify(b))));
+  if (!start || !previous.latestClub || !current.latestClub || previous.lastClubAt !== start
+    || current.lastMatchAt !== now || current.lastClubAt !== now || unhealthy(previous) || unhealthy(current)
+    || deficits(previous) !== deficits(current)
+    || !Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(now)) || Date.parse(start) >= Date.parse(now)
+    || ambiguous || intersectsGap(start, now, current.gaps)
+    || matches.some(match => !match.completed || completionTimestampEvidence(match, input.policy) === "unverified"
+      || !Number.isSafeInteger(match.clubScore) || match.clubScore < 0
+      || !Number.isSafeInteger(match.opponentScore) || match.opponentScore < 0
+      || match.result !== (match.clubScore > match.opponentScore ? "win" : match.clubScore < match.opponentScore ? "loss" : "draw"))) {
+    return undefined;
+  }
+  const comparison = comparableClubDeltas(previous.latestClub, current.latestClub, matches);
+  if (!comparison.consistent || comparison.reset || comparison.discrepancies.length) return undefined;
+  return {
+    startAt: previous.verifiedCoverage?.endAt === start
+      && previous.verifiedCoverage.timestampPolicy?.eaSemantics === input.policy.eaSemantics
+      && previous.verifiedCoverage.timestampPolicy?.legacySource === input.policy.legacySource
+      ? previous.verifiedCoverage.startAt : start,
+    endAt: now,
+    timestampPolicy: input.policy
+  };
 }
 
 export function reconcileClub(input: {

@@ -20,7 +20,7 @@ import type { ClubSnapshot, DetectedEvent, GamingSession, Match } from "../types
 import { SessionsService } from "../services/sessions.service.js";
 import { determineMode, getPollingInterval } from "../scheduler/adaptive-scheduler.js";
 import { parseSeasonCalendar } from "../services/season-calendar.js";
-import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, intersectsGap, possibleGap, reconcileClub } from "../services/reconciliation.js";
+import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, intersectsGap, possibleGap, reconcileClub, updateVerifiedCoverage } from "../services/reconciliation.js";
 import { debutConfirmations, eligibleDebut, makeDebutEvent } from "../services/player-debut.js";
 import { TemplateGenerator, validateTweet } from "../generation/template.generator.js";
 import { disabledDivisionDirections, planDivisionTransitions } from "../services/division-transitions.js";
@@ -835,6 +835,18 @@ export class PollMatchesJob {
       this.startupReconciliation = false;
     }
     sync.consecutiveFailures = failed ? sync.consecutiveFailures + 1 : 0;
+    if (input.previous.lastMatchAt && input.club
+      && (sync.gaps.length > 0 || sync.discrepancies.length > 0 || input.previous.verifiedCoverage)) {
+      const start = input.previous.lastMatchAt;
+      const policy = { eaSemantics: this.env.EA_MATCH_TIMESTAMP_SEMANTICS, legacySource: this.env.LEGACY_MATCH_SOURCE };
+      const [matches, ambiguous] = await Promise.all([
+        this.repository.getMatchesBetween(start, now),
+        this.repository.hasUnverifiedCompetitiveMatchesObservedSince(start, policy)
+      ]);
+      sync.verifiedCoverage = updateVerifiedCoverage({ previous: input.previous, current: sync, now, matches, ambiguous, policy });
+    } else {
+      sync.verifiedCoverage = undefined;
+    }
     if (!(await this.repository.saveSyncState(sync))) throw new Error("Synchronization state changed concurrently.");
     return { ...sync, revision: sync.revision + 1 };
   }

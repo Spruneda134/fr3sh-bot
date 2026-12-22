@@ -14,6 +14,7 @@ import { buildGenerationContext } from "../generation/context.js";
 import { TemplateGenerator } from "../generation/template.generator.js";
 import { formatRecapDateRange } from "../services/recap-dates.js";
 import { completionTimestampEvidence, type MatchTimestampPolicy } from "../services/match-timestamp-policy.js";
+import { hasIndependentWeeklyCoverage, isHistoricalCoverageCandidate } from "../services/reconciliation.js";
 import type { GraphicAttachmentProvider, GraphicLogger, GraphicPreparation } from "../graphics/attachment.service.js";
 import type { DetectedEvent, Match } from "../types/index.js";
 
@@ -161,6 +162,24 @@ export class QueueWorker {
         const approval = await this.repository.validateWeeklyApprovalPublication(
           this.workerId, event.data.weekKey, event.id, this.options.weeklyReconciliationIntervalHours, this.options.timestampPolicy);
         if (!approval.valid) approvalProblem = approval.reason ?? "Historical approval requires review.";
+      }
+    }
+    if ((event.type === "WEEKLY_RECAP" || event.type === "WEEKLY_STANDOUTS") && event.data.verifiedCoverageRequired === true) {
+      const { intervalStartAt, intervalEndAt } = event.data;
+      const hours = this.options.weeklyReconciliationIntervalHours;
+      const sync = await this.repository.getSyncState();
+      const full = sync.lastFullAt ? Date.parse(sync.lastFullAt) : NaN;
+      const lastMatch = sync.lastMatchAt ? Date.parse(sync.lastMatchAt) : NaN;
+      if (typeof intervalStartAt !== "string" || typeof intervalEndAt !== "string"
+        || !hours || !Number.isFinite(hours) || hours <= 0 || !this.options.timestampPolicy
+        || !Number.isFinite(full) || full > now.getTime() || now.getTime() - full > hours * 3_600_000
+        || !Number.isFinite(lastMatch) || lastMatch > now.getTime() || sync.lastMatchAt !== sync.lastClubAt
+        || lastMatch < Date.parse(intervalEndAt)
+        || sync.consecutiveFailures > 0 || sync.matchError || sync.clubError || sync.pollError || sync.memberUnavailable
+        || sync.warnings?.length || sync.clubWarnings?.length
+        || (sync.candidate && !isHistoricalCoverageCandidate(sync, intervalStartAt))
+        || !hasIndependentWeeklyCoverage(sync, intervalStartAt, intervalEndAt, this.options.timestampPolicy, now)) {
+        approvalProblem = "Independent weekly coverage or current synchronization requires review.";
       }
     }
     const problem = queued.publicCopyVersion !== 2 ? "public copy version requires review"

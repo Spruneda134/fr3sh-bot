@@ -5,7 +5,7 @@ import type { BotRepository, EaPlayerIdentity, SyncState } from "../src/database
 import { SupabaseRepository } from "../src/database/supabase.repository.js";
 import { PollMatchesJob } from "../src/jobs/poll-matches.job.js";
 import type { ClubsProvider } from "../src/providers/provider.interface.js";
-import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, possibleGap, reconcileClub, synchronizationHealth } from "../src/services/reconciliation.js";
+import { comparableClubDeltas, comparablePlayerDeltas, historyAfterGaps, possibleGap, reconcileClub, synchronizationHealth, updateVerifiedCoverage } from "../src/services/reconciliation.js";
 import type { ClubSnapshot, EaMemberStats, Match } from "../src/types/index.js";
 import { createTestDatabase } from "./helpers/pglite.js";
 
@@ -29,6 +29,35 @@ const identity = (goals: number, appearances = 10, extra: Partial<EaPlayerIdenti
 const empty = (): SyncState => ({ revision: 0, consecutiveFailures: 0, discrepancies: [], gaps: [] });
 
 describe("reconciliation comparisons", () => {
+  it("extends independent coverage only across consecutive clean and consistent observations", () => {
+    const discrepancies = [
+      { scope:"club" as const, subject:"club", metric:"gamesPlayed", eaDelta:99, archivedDelta:95 },
+      { scope:"player" as const, subject:"p1", metric:"goals", eaDelta:10, archivedDelta:8 }
+    ];
+    const policy = {eaSemantics:"unverified" as const,legacySource:"unknown" as const};
+    const prior: SyncState = { ...empty(), lastMatchAt:stamp(1), lastClubAt:stamp(1), latestClub:snapshot(),
+      verifiedCoverage:{startAt:stamp(0),endAt:stamp(1),timestampPolicy:policy}, discrepancies,
+      gaps:[{id:"old",startAt:stamp(-2),endAt:stamp(-1),status:"pending"}],
+      candidate:{startAt:stamp(-2),firstSeenAt:stamp(-1),signature:"old",deficit:4} };
+    const current: SyncState = { ...prior, lastMatchAt:stamp(3), lastClubAt:stamp(3),
+      latestClub:snapshot({gamesPlayed:101,wins:51,goalsFor:202}),
+      discrepancies:discrepancies.map(item => ({...item,eaDelta:item.eaDelta+1,archivedDelta:item.archivedDelta+1})) };
+    const input = {previous:prior,current,now:stamp(3),matches:[match("proof",2,{completedAtVerified:true})],
+      ambiguous:false,policy};
+    expect(updateVerifiedCoverage(input)).toEqual({startAt:stamp(0),endAt:stamp(3),timestampPolicy:policy});
+    expect(updateVerifiedCoverage({...input,policy:{...policy,eaSemantics:"completion"}}))
+      .toEqual({startAt:stamp(1),endAt:stamp(3),timestampPolicy:{...policy,eaSemantics:"completion"}});
+    expect(updateVerifiedCoverage({...input,ambiguous:true})).toBeUndefined();
+    expect(updateVerifiedCoverage({...input,current:{...current,candidate:{...prior.candidate!,deficit:5}}})).toBeUndefined();
+    expect(updateVerifiedCoverage({...input,current:{...current,matchError:"unavailable"}})).toBeUndefined();
+    expect(updateVerifiedCoverage({...input,current:{...current,discrepancies:[
+      {...discrepancies[0]!,eaDelta:100}, discrepancies[1]!
+    ]}})).toBeUndefined();
+    expect(updateVerifiedCoverage({...input,current:{...current,gaps:[
+      ...current.gaps,{id:"new",startAt:stamp(2),endAt:stamp(3),status:"pending"}
+    ]}})).toBeUndefined();
+  });
+
   it("compares club deltas over the observed interval without treating pre-activation totals as missing", () => {
     const matches = [match("a", 1), match("b", 2, { competitionType: "friendly" })];
     const result = comparableClubDeltas(snapshot(), snapshot({ gamesPlayed: 101, wins: 51, goalsFor: 202 }), matches);
@@ -198,6 +227,30 @@ describe("persistent reconciliation", () => {
   ];
 
   for (const [label, create] of factories) {
+    it(`${label}: persists independent coverage across healthy polls despite a known older counter gap`, async () => {
+      const {repo,reopen}=await create();
+      const old=match("old",-1,{completedAtVerified:true});
+      await repo.initializeBaseline({matches:[old],snapshot:snapshot(),now:baseline});
+      const provider=new Provider();
+      provider.matches=[old];
+      await new PollMatchesJob(provider,repo,env).run(clock(1));
+      const sync=await repo.getSyncState();
+      sync.clubAnchor={at:baseline,snapshot:snapshot({gamesPlayed:96,wins:46,goalsFor:192})};
+      sync.gaps=[{id:"old-gap",startAt:baseline,endAt:stamp(0.5),status:"pending",evidence:"counter"}];
+      sync.discrepancies=[
+        {scope:"club",subject:"club",metric:"gamesPlayed",eaDelta:4,archivedDelta:0},
+        {scope:"club",subject:"club",metric:"wins",eaDelta:4,archivedDelta:0},
+        {scope:"club",subject:"club",metric:"goalsFor",eaDelta:8,archivedDelta:0}
+      ];
+      sync.candidate={startAt:baseline,firstSeenAt:stamp(0.5),signature:"old",deficit:4};
+      await repo.saveSyncState(sync);
+      await new PollMatchesJob(provider,reopen(),env).run(clock(2));
+      const timestampPolicy={eaSemantics:env.EA_MATCH_TIMESTAMP_SEMANTICS,legacySource:env.LEGACY_MATCH_SOURCE};
+      expect((await reopen().getSyncState()).verifiedCoverage).toEqual({startAt:stamp(1),endAt:stamp(2),timestampPolicy});
+      await new PollMatchesJob(provider,reopen(),env).run(clock(3));
+      expect((await reopen().getSyncState()).verifiedCoverage).toEqual({startAt:stamp(1),endAt:stamp(3),timestampPolicy});
+    });
+
     it(`${label}: recovers a short outage and immediately reconciles across restart`, async () => {
       const { repo, reopen } = await create();
       const old = match("old", -1, { result: "loss", clubScore: 0, opponentScore: 1 });

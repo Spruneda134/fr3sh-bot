@@ -93,7 +93,8 @@ function windowForCurrentLocalWeek(
     reportStart.getUTCDate(), 0, 0, timezone);
   const end = zonedDateTimeToUtc(monday.getUTCFullYear(), monday.getUTCMonth() + 1,
     monday.getUTCDate(), 0, 0, timezone);
-  const scheduled = zonedDateTimeToUtc(local.year, local.month, local.day, hour, minute, timezone);
+  const scheduled = zonedDateTimeToUtc(monday.getUTCFullYear(), monday.getUTCMonth() + 1,
+    monday.getUTCDate(), hour, minute, timezone);
   return {
     weekKey: localDateKey(reportStart.getUTCFullYear(), reportStart.getUTCMonth() + 1, reportStart.getUTCDate()),
     startAt: start.toISOString(),
@@ -116,7 +117,7 @@ export function weeklyReportWindowForNow(
   return windowForCurrentLocalWeek(local, timezone, hour, minute);
 }
 
-/** Returns the reporting interval associated with the most recent local Monday schedule. */
+/** Returns the reporting interval ending on the Monday of the current local week. */
 export function latestWeeklyReportWindow(now: Date, timezone: string, postTime: string): WeeklyReportWindow {
   if (!Number.isFinite(now.getTime())) throw new Error("Weekly reporting clock is invalid.");
   const { hour, minute } = parseTime(postTime);
