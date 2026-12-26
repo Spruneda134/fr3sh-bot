@@ -18,6 +18,63 @@ beforeAll(async()=>{
 });
 
 describe("dashboard live and runtime migrations",()=>{
+  it("executes V2.0.1 public projections with preferred names and separate EA totals",async()=>{
+    await db.exec(`
+      insert into players(id,username,position) values
+        ('p1','UwU_Unknown','Forward'),
+        ('p2','fr3sh_Cactus407','Midfielder')
+      on conflict(id) do update set username=excluded.username, position=excluded.position;
+      insert into ea_player_identities(club_id,player_id,gamertag,character_name,active,trusted)
+      values
+        ('${club}','p1','UwU_Unknown','Ramirez',true,'{}'::jsonb),
+        ('${club}','p2','fr3sh_Cactus407','La Bomba',true,'{}'::jsonb)
+      on conflict(club_id,player_id) do update set character_name=excluded.character_name,active=excluded.active,gamertag=excluded.gamertag;
+      insert into player_career_stats(club_id,player_id,source,matches_played,goals,assists,rating_sum,rating_known_matches,as_of)
+      values
+        ('${club}','p1','ea_reported',788,420,120,240,30,now()),
+        ('${club}','p2','ea_reported',600,95,260,210,28,now())
+      on conflict(club_id,player_id,source) do update set matches_played=excluded.matches_played,goals=excluded.goals,assists=excluded.assists;
+      insert into matches(id,club_id,completed_at,opponent_name,club_score,opponent_score,result,competition_type,raw)
+      values
+        ('m1','${club}',now()-interval '2 days','Northbridge',4,1,'win','league','{}'::jsonb),
+        ('m2','${club}',now()-interval '1 day','Atlas',2,2,'draw','league','{}'::jsonb)
+      on conflict(id) do update set club_score=excluded.club_score;
+      insert into player_match_stats(match_id,player_id,goals,assists,rating,passes,pass_attempts,tackles,interceptions,saves,clean_sheet,player_of_the_match)
+      values
+        ('m1','p1',3,1,9.2,40,50,3,2,0,false,true),
+        ('m2','p1',1,2,8.8,35,44,2,1,0,false,false),
+        ('m2','p2',0,3,8.6,52,61,5,4,0,true,false)
+      on conflict(match_id,player_id) do update set goals=excluded.goals,assists=excluded.assists;
+      insert into club_snapshots(club_id,snapshot_at,division,season,games_played,wins,draws,losses,goals_for,goals_against,source,raw)
+      values ('${club}',now(),3,6,788,410,180,198,1420,900,'ea','{"skillRating":1850,"promotions":4,"relegations":2,"goalsFor":1420,"goalsAgainst":900}'::jsonb)
+      on conflict do nothing;
+    `);
+    await db.exec("set role anon");
+    try {
+      const squad=await db.query<{r:{total:number;players:Array<{preferredName:string;eaMatches:number}>}}>(
+        "select public_list_players(25,0,null) r");
+      expect(squad.rows[0]?.r.total).toBeGreaterThanOrEqual(2);
+      expect(squad.rows[0]?.r.players.map(p=>p.preferredName)).toContain("Ramirez");
+      expect(squad.rows[0]?.r.players.map(p=>p.preferredName)).toContain("La Bomba");
+      expect(squad.rows[0]?.r.players.find(p=>p.preferredName==="Ramirez")?.eaMatches).toBe(788);
+
+      const overview=await db.query<{r:{eaSnapshot:{matchesPlayed:number};totals:{matchesPlayed:number}}}>(
+        "select public_club_overview() r");
+      expect(overview.rows[0]?.r.eaSnapshot.matchesPlayed).toBe(788);
+      expect(overview.rows[0]?.r.totals.matchesPlayed).toBe(2);
+
+      const leaderboard=await db.query<{r:{rows:Array<{name:string}>}}>(
+        "select public_leaderboard('goals','all',null,null) r");
+      expect(leaderboard.rows[0]?.r.rows.map(p=>p.name)).toContain("Ramirez");
+
+      const compare=await db.query<{r:{players:Array<{name:string}>}}>(
+        "select public_player_comparison('p1','p2') r");
+      expect(compare.rows[0]?.r.players.map(p=>p.name)).toContain("La Bomba");
+    } finally {
+      await db.exec("reset role");
+    }
+  });
+
   it("rejects anonymous and unauthorized users",async()=>{
     await db.exec("select set_config('request.jwt.claim.sub','',false)");
     const result=await db.query<{r:unknown}>("select dashboard_get_overview($1) r",[club]);
